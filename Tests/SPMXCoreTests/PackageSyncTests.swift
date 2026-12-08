@@ -314,18 +314,33 @@ struct PackageSyncTests {
         try FileManager.default.createDirectory(at: syntaxFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("user-plain-modification".utf8).write(to: syntaxFile)
 
-        // Hydrate without --force -> both modified checkouts must be preserved
+        // Hydrate without --force -> both existing checkouts must be preserved without invoking git status
         let safeResult = try engine.hydrate(project: worktreeB, options: HydrateOptions(force: false))
         #expect(safeResult.hydratedCheckouts.isEmpty)
         #expect(safeResult.skippedCheckouts.count == 2)
 
         let skippedFirebase = try #require(safeResult.skippedCheckouts.first { $0.identity == "firebase-ios-sdk" })
-        #expect(skippedFirebase.reason == .locallyModified)
+        #expect(skippedFirebase.reason == .alreadyExists)
         let skippedSyntax = try #require(safeResult.skippedCheckouts.first { $0.identity == "swift-syntax" })
         #expect(skippedSyntax.reason == .alreadyExists)
 
         #expect(try String(contentsOf: firebaseFile, encoding: .utf8) == "user-local-modification")
         #expect(try String(contentsOf: syntaxFile, encoding: .utf8) == "user-plain-modification")
+
+        // Hydrate with deduplicateCleanEntries -> dirty git checkout is detected as locallyModified,
+        // while non-git checkout is deduplicated from store
+        let dedupResult = try engine.hydrate(
+            project: worktreeB,
+            options: HydrateOptions(force: false, deduplicateCleanEntries: true)
+        )
+        #expect(dedupResult.hydratedCheckouts.map(\.identity) == ["swift-syntax"])
+        let dedupFirebase = try #require(dedupResult.skippedCheckouts.first { $0.identity == "firebase-ios-sdk" })
+        #expect(dedupFirebase.reason == .locallyModified)
+        #expect(try String(contentsOf: firebaseFile, encoding: .utf8) == "user-local-modification")
+        #expect(try String(contentsOf: syntaxFile, encoding: .utf8) == "clean-store-syntax")
+
+        // Restore plain modification on swift-syntax before testing --force
+        try Data("user-plain-modification".utf8).write(to: syntaxFile)
 
         // Hydrate with --force -> both checkouts are overwritten from store
         let forcedResult = try engine.hydrate(project: worktreeB, options: HydrateOptions(force: true))

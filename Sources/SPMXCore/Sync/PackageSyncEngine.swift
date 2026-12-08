@@ -233,12 +233,23 @@ public struct PackageSyncEngine: Sendable {
             if itemExists(at: destinationURL) {
                 let isEmpty = isDirectoryEmpty(at: destinationURL)
                 if !isEmpty && !options.force {
+                    if !options.deduplicateCleanEntries {
+                        options.verboseLogger?("Preserving existing checkout '\(folderName)' (\(SkippedCheckoutReason.alreadyExists.rawValue))")
+                        skippedCheckouts.append(SkippedCheckout(
+                            identity: identity,
+                            revision: revision,
+                            destinationURL: destinationURL,
+                            reason: .alreadyExists
+                        ))
+                        continue
+                    }
+
                     let treeStatus = checkGitWorkingTree(
                         at: destinationURL,
                         timeout: options.commandTimeout,
                         verboseLogger: options.verboseLogger
                     )
-                    if !options.deduplicateCleanEntries || treeStatus != .clean {
+                    if treeStatus != .clean {
                         let reason: SkippedCheckoutReason = switch treeStatus {
                         case .dirty: .locallyModified
                         case .timedOut: .timedOut
@@ -1021,17 +1032,6 @@ public struct PackageSyncEngine: Sendable {
 
                 guard isDirectory(at: entryURL) else { continue }
 
-                if containsPartialMarker(at: entryURL) {
-                    options.verboseLogger?("Ignoring checkout '\(name)': contains .partial marker")
-                    skippedItems.append(SkippedHarvestItem(
-                        kind: "checkout",
-                        identifier: name,
-                        path: entryURL.path,
-                        reason: "contains .partial marker"
-                    ))
-                    continue
-                }
-
                 if isDirectoryEmpty(at: entryURL) {
                     skippedItems.append(SkippedHarvestItem(
                         kind: "checkout",
@@ -1050,6 +1050,33 @@ public struct PackageSyncEngine: Sendable {
                         identifier: identity,
                         path: entryURL.path,
                         reason: "missing revision"
+                    ))
+                    continue
+                }
+
+                if !options.overwriteStore,
+                   store.hasCheckout(identity: identity, revision: revision),
+                   let cachedStoreURL = try? store.checkoutURL(identity: identity, revision: revision) {
+                    validCheckoutIdentities.insert(identity)
+                    options.verboseLogger?("Checkout already cached: \(identity)@\(revision)")
+                    harvestedCheckouts.append(HarvestedCheckout(
+                        identity: identity,
+                        revision: revision,
+                        sourceURL: entryURL,
+                        storeURL: cachedStoreURL,
+                        alreadyCached: true,
+                        cloneMethod: nil
+                    ))
+                    continue
+                }
+
+                if containsPartialMarker(at: entryURL) {
+                    options.verboseLogger?("Ignoring checkout '\(name)': contains .partial marker")
+                    skippedItems.append(SkippedHarvestItem(
+                        kind: "checkout",
+                        identifier: name,
+                        path: entryURL.path,
+                        reason: "contains .partial marker"
                     ))
                     continue
                 }
@@ -2491,12 +2518,13 @@ public struct PackageSyncEngine: Sendable {
         if env["GIT_TERMINAL_PROMPT"] == nil {
             env["GIT_TERMINAL_PROMPT"] = "0"
         }
+        let effectiveTimeout = timeout.map { min($0, 5.0) } ?? 5.0
         do {
             let result = try CommandExecutor.run(
                 executablePath: "/usr/bin/git",
                 arguments: ["-C", directoryURL.path, "status", "--porcelain"],
                 environment: env,
-                timeout: timeout
+                timeout: effectiveTimeout
             )
             guard result.exitCode == 0 else { return .clean }
             let meaningfulLines = result.stdout
