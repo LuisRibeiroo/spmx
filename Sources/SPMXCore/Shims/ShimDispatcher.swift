@@ -550,15 +550,22 @@ public struct ShimDispatcher: Sendable {
                 environment: environment,
                 homeDirectory: homeDirectory
             )
-            if cacheConfig.isEnabled
-                && cacheProbe.isXcodeCompilationCacheSupported(
-                    xcodebuildPath: realXcodebuild,
-                    environment: sanitizedEnv
-                ) {
+            if !cacheConfig.isEnabled {
+                verboseLogger?("xcodebuild compilation cache: disabled (SPMX_NO_COMPILE_CACHE=1)")
+            } else if cacheProbe.isXcodeCompilationCacheSupported(
+                xcodebuildPath: realXcodebuild,
+                environment: sanitizedEnv
+            ) {
                 try? cacheConfig.ensureCacheDirectoryExists()
-                finalArguments.append(contentsOf: cacheConfig.xcodebuildArguments)
+                let injectedArgs = cacheConfig.xcodebuildArguments
+                finalArguments.append(contentsOf: injectedArgs)
                 injectedCompilationCache = true
+                verboseLogger?("xcodebuild compilation cache: enabled (\(injectedArgs.joined(separator: " ")))")
+            } else {
+                verboseLogger?("xcodebuild compilation cache: skipped (Xcode < 16)")
             }
+        } else if analysis.isBuildAction {
+            verboseLogger?("xcodebuild compilation cache: skipped (explicit COMPILATION_CACHE_* arguments provided)")
         }
 
         let exitCode = try processExecutor.execute(

@@ -39,19 +39,28 @@ public struct CompilationCacheConfig: Equatable, Sendable {
     public static let directoryEnvironmentKey = "SPMX_COMPILATION_CACHE_DIR"
     public static let disableEnvironmentKey = "SPMX_NO_COMPILE_CACHE"
     public static let sizeLimitEnvironmentKey = "SPMX_COMPILATION_CACHE_SIZE_LIMIT"
+    public static let metricsEnvironmentKey = "SPMX_COMPILE_CACHE_METRICS"
 
     public let cacheDirectory: URL
     public let isEnabled: Bool
     public let sizeLimit: String?
+    public let emitDiagnosticRemarks: Bool
 
-    public init(cacheDirectory: URL, isEnabled: Bool, sizeLimit: String? = nil) {
+    public init(
+        cacheDirectory: URL,
+        isEnabled: Bool,
+        sizeLimit: String? = nil,
+        emitDiagnosticRemarks: Bool = false
+    ) {
         self.cacheDirectory = cacheDirectory.standardizedFileURL
         self.isEnabled = isEnabled
         self.sizeLimit = sizeLimit
+        self.emitDiagnosticRemarks = emitDiagnosticRemarks
     }
 
     /// Resolves the compilation cache directory (`~/.spmx/compilation-cache` or `SPMX_COMPILATION_CACHE_DIR`),
     /// optional size limit (`SPMX_COMPILATION_CACHE_SIZE_LIMIT`),
+    /// diagnostic remarks (`SPMX_COMPILE_CACHE_METRICS=1`),
     /// and whether compilation caching is enabled (`SPMX_NO_COMPILE_CACHE=1` disables it).
     public static func resolve(
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -62,10 +71,12 @@ public struct CompilationCacheConfig: Equatable, Sendable {
         let rawLimit = environment[sizeLimitEnvironmentKey]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let sizeLimit = (rawLimit?.isEmpty == false) ? rawLimit : nil
+        let emitDiagnosticRemarks = isTruthy(environment[metricsEnvironmentKey])
         return CompilationCacheConfig(
             cacheDirectory: directory,
             isEnabled: !disabled,
-            sizeLimit: sizeLimit
+            sizeLimit: sizeLimit,
+            emitDiagnosticRemarks: emitDiagnosticRemarks
         )
     }
 
@@ -94,6 +105,40 @@ public struct CompilationCacheConfig: Equatable, Sendable {
         )
     }
 
+    /// Normalizes a user size limit (e.g. `2GB`, `1.5G`, `500MB`, `2GiB`) into the format accepted by
+    /// `xcodebuild`'s `COMPILATION_CACHE_LIMIT_SIZE` (integer with optional `K`/`M`/`G`/`T` suffix, or integer bytes).
+    public static func normalizeSizeLimitForXcodebuild(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "0" { return "0" }
+
+        let digits = trimmed.prefix { $0.isNumber }
+        if digits.count == trimmed.count {
+            return String(digits)
+        }
+
+        let suffix = trimmed.dropFirst(digits.count)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        if !digits.isEmpty, digits.count + trimmed.dropFirst(digits.count).count == trimmed.count {
+            switch suffix {
+            case "K", "M", "G", "T":
+                return "\(digits)\(suffix)"
+            case "KB", "MB", "GB", "TB":
+                return "\(digits)\(suffix.dropLast())"
+            case "B", "BYTE", "BYTES":
+                return String(digits)
+            default:
+                break
+            }
+        }
+
+        if let parsedBytes = StoreManager.parseByteSize(trimmed) {
+            return String(parsedBytes)
+        }
+        return nil
+    }
+
     /// Build settings arguments injected into `xcodebuild` build actions on Xcode 16+.
     public var xcodebuildArguments: [String] {
         var args = [
@@ -101,8 +146,11 @@ public struct CompilationCacheConfig: Equatable, Sendable {
             "COMPILATION_CACHE_ENABLE_PLUGIN_CACHING=YES",
             "COMPILATION_CACHE_CAS_PATH=\(cacheDirectory.path)"
         ]
-        if let sizeLimit, !sizeLimit.isEmpty {
-            args.append("COMPILATION_CACHE_LIMIT_SIZE=\(sizeLimit)")
+        if emitDiagnosticRemarks {
+            args.append("COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES")
+        }
+        if let sizeLimit, let normalizedLimit = Self.normalizeSizeLimitForXcodebuild(sizeLimit) {
+            args.append("COMPILATION_CACHE_LIMIT_SIZE=\(normalizedLimit)")
         }
         return args
     }

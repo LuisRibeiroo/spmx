@@ -893,7 +893,7 @@ struct ShimDispatcherTests {
             "COMPILATION_CACHE_ENABLE_CACHING=NO"
         ])
 
-        // SPMX_COMPILATION_CACHE_SIZE_LIMIT injects COMPILATION_CACHE_LIMIT_SIZE on xcodebuild
+        // SPMX_COMPILATION_CACHE_SIZE_LIMIT normalizes GB/MB and decimals for xcodebuild, and SPMX_COMPILE_CACHE_METRICS=1 injects remarks
         let sizedOutcome = try dispatcher.dispatch(
             argv0: "xcodebuild",
             arguments: [
@@ -905,11 +905,19 @@ struct ShimDispatcherTests {
             workingDirectory: projectDir.path,
             environment: [
                 "PATH": binDir.path,
-                CompilationCacheConfig.sizeLimitEnvironmentKey: "2G"
+                CompilationCacheConfig.sizeLimitEnvironmentKey: "2GB",
+                CompilationCacheConfig.metricsEnvironmentKey: "1"
             ]
         )
         #expect(sizedOutcome.injectedCompilationCache == true)
         #expect(sizedOutcome.forwardedArguments.contains("COMPILATION_CACHE_LIMIT_SIZE=2G"))
+        #expect(sizedOutcome.forwardedArguments.contains("COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES"))
+
+        #expect(CompilationCacheConfig.normalizeSizeLimitForXcodebuild("500MB") == "500M")
+        #expect(CompilationCacheConfig.normalizeSizeLimitForXcodebuild("1.5G") == "1500000000")
+        #expect(CompilationCacheConfig.normalizeSizeLimitForXcodebuild("2GiB") == "2147483648")
+        #expect(CompilationCacheConfig.normalizeSizeLimitForXcodebuild("0") == "0")
+        #expect(CompilationCacheConfig.normalizeSizeLimitForXcodebuild("bad") == nil)
 
         // Explicit COMPILATION_CACHE_LIMIT_SIZE suppresses duplicate injection
         let explicitLimitOutcome = try dispatcher.dispatch(

@@ -202,9 +202,21 @@ struct StoreCommand: ParsableCommand {
 
         @Option(
             name: .long,
-            help: "Compact or clear the compilation cache if it exceeds this size (e.g. 500M, 1.5G, 2GB)."
+            help: "Compact the compilation cache via llvm-cas --prune if it exceeds this size (e.g. 500M, 1.5G, 2GB)."
         )
         var maxCacheSize: String?
+
+        @Flag(
+            name: .long,
+            help: "Reset the compilation cache atomically if compaction cannot bring it under --max-cache-size."
+        )
+        var resetOnOverflow: Bool = false
+
+        @Flag(
+            name: .long,
+            help: "CI preset: immediately prune unreferenced store entries (--older-than 0) while preserving active CAS compaction."
+        )
+        var ci: Bool = false
 
         @Option(
             name: .long,
@@ -253,6 +265,8 @@ struct StoreCommand: ParsableCommand {
                 olderThan: olderThan,
                 cleanCompilationCache: cleanCompilationCache,
                 maxCacheSize: maxCacheSize,
+                resetOnOverflow: resetOnOverflow,
+                ciMode: ci,
                 autoEvery: autoEvery,
                 enableAuto: enableAuto,
                 disableAuto: disableAuto,

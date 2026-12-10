@@ -168,6 +168,8 @@ public struct PruneOptions: Sendable, Equatable {
     public var olderThanDays: Int
     public var cleanCompilationCache: Bool
     public var maxCompilationCacheBytes: UInt64?
+    public var resetCompilationCacheOnOverflow: Bool
+    public var ciMode: Bool
     public var now: Date
 
     public init(
@@ -175,12 +177,16 @@ public struct PruneOptions: Sendable, Equatable {
         olderThanDays: Int = 30,
         cleanCompilationCache: Bool = false,
         maxCompilationCacheBytes: UInt64? = nil,
+        resetCompilationCacheOnOverflow: Bool = false,
+        ciMode: Bool = false,
         now: Date = Date()
     ) {
         self.dryRun = dryRun
         self.olderThanDays = olderThanDays
         self.cleanCompilationCache = cleanCompilationCache
         self.maxCompilationCacheBytes = maxCompilationCacheBytes
+        self.resetCompilationCacheOnOverflow = resetCompilationCacheOnOverflow
+        self.ciMode = ciMode
         self.now = now
     }
 }
@@ -190,15 +196,18 @@ public struct PruneReport: Sendable, Equatable, Codable {
     public let dryRun: Bool
     public let removedMissingProjects: [String]
     public let removedCheckouts: [String]
+    public let removedRepositories: [String]
     public let removedArtifacts: [String]
     public let removedPrebuilts: [String]
     public let removedCompilationCacheEntries: [String]
     public let compilationCacheCompacted: Bool
+    public let compilationCacheExceededMaxSize: Bool
     public let reclaimedBytes: UInt64
 
     public var totalRemovedCount: Int {
         removedMissingProjects.count
             + removedCheckouts.count
+            + removedRepositories.count
             + removedArtifacts.count
             + removedPrebuilts.count
             + removedCompilationCacheEntries.count
@@ -208,19 +217,23 @@ public struct PruneReport: Sendable, Equatable, Codable {
         dryRun: Bool,
         removedMissingProjects: [String],
         removedCheckouts: [String],
+        removedRepositories: [String] = [],
         removedArtifacts: [String],
         removedPrebuilts: [String],
         removedCompilationCacheEntries: [String],
         compilationCacheCompacted: Bool = false,
+        compilationCacheExceededMaxSize: Bool = false,
         reclaimedBytes: UInt64
     ) {
         self.dryRun = dryRun
         self.removedMissingProjects = removedMissingProjects
         self.removedCheckouts = removedCheckouts
+        self.removedRepositories = removedRepositories
         self.removedArtifacts = removedArtifacts
         self.removedPrebuilts = removedPrebuilts
         self.removedCompilationCacheEntries = removedCompilationCacheEntries
         self.compilationCacheCompacted = compilationCacheCompacted
+        self.compilationCacheExceededMaxSize = compilationCacheExceededMaxSize
         self.reclaimedBytes = reclaimedBytes
     }
 }
@@ -525,15 +538,17 @@ public struct StoreManager: Sendable {
             fileManager: fileManager
         )
 
-        let cutoffDate: Date? = options.olderThanDays > 0
+        let cutoffDate: Date? = (!options.ciMode && options.olderThanDays > 0)
             ? options.now.addingTimeInterval(-Double(options.olderThanDays) * 86_400)
             : nil
 
         var removedCheckouts: [String] = []
+        var removedRepositories: [String] = []
         var removedArtifacts: [String] = []
         var removedPrebuilts: [String] = []
         var removedCacheEntries: [String] = []
         var compilationCacheCompacted = false
+        var compilationCacheExceededMaxSize = false
         var reclaimedBytes: UInt64 = 0
 
         // 1. Prune unreferenced checkouts
@@ -552,7 +567,23 @@ public struct StoreManager: Sendable {
             }
         }
 
-        // 2. Prune unreferenced artifacts
+        // 2. Prune unreferenced bare repositories
+        for entry in scanRepositories(fileManager: fileManager) {
+            let isReferenced = references.referencedIdentities.contains(entry.identity)
+                || references.fallbackIdentities.contains(entry.identity)
+            guard !isReferenced else { continue }
+            guard isEligibleForPrune(url: entry.url, cutoffDate: cutoffDate, fileManager: fileManager) else {
+                continue
+            }
+
+            removedRepositories.append(entry.url.path)
+            reclaimedBytes += entry.sizeBytes
+            if !options.dryRun {
+                try fileManager.removeItem(at: entry.url)
+            }
+        }
+
+        // 3. Prune unreferenced artifacts
         for entry in scanArtifacts(fileManager: fileManager) {
             let isReferenced = references.artifactKeys.contains(entry.relativeKey)
                 || references.fallbackIdentities.contains(entry.identity)
@@ -569,7 +600,7 @@ public struct StoreManager: Sendable {
             }
         }
 
-        // 3. Prune unreferenced prebuilts
+        // 4. Prune unreferenced prebuilts
         for entry in scanPrebuilts(fileManager: fileManager) {
             let isReferenced = references.prebuiltKeys.contains(entry.relativeKey)
                 || references.wildcardPrebuiltEntries.contains(entry.entryName)
@@ -587,18 +618,22 @@ public struct StoreManager: Sendable {
             }
         }
 
-        // 4. Prune compilation-cache atomically as a whole unit (or compact via llvm-cas when enforcing max size)
+        // 5. Prune compilation-cache atomically as a whole unit (or compact via llvm-cas when enforcing max size)
         if DiagnosticsSupport.isDirectory(atPath: compilationCacheURL.path, fileManager: fileManager) {
+            let allowAgeBasedWipe = !options.ciMode && options.maxCompilationCacheBytes == nil
             let cacheResult = try pruneCompilationCache(
                 at: compilationCacheURL,
-                cutoffDate: cutoffDate,
+                cutoffDate: allowAgeBasedWipe ? cutoffDate : nil,
+                allowAgeBasedWipe: allowAgeBasedWipe,
                 explicitClean: options.cleanCompilationCache,
                 maxCacheSizeBytes: options.maxCompilationCacheBytes,
+                resetOnOverflow: options.resetCompilationCacheOnOverflow,
                 dryRun: options.dryRun,
                 fileManager: fileManager
             )
             removedCacheEntries = cacheResult.removedPaths
             compilationCacheCompacted = cacheResult.compacted
+            compilationCacheExceededMaxSize = cacheResult.exceededMaxSize
             reclaimedBytes += cacheResult.reclaimedBytes
         }
 
@@ -606,10 +641,12 @@ public struct StoreManager: Sendable {
             dryRun: options.dryRun,
             removedMissingProjects: missingProjectKeys.sorted(),
             removedCheckouts: removedCheckouts.sorted(),
+            removedRepositories: removedRepositories.sorted(),
             removedArtifacts: removedArtifacts.sorted(),
             removedPrebuilts: removedPrebuilts.sorted(),
             removedCompilationCacheEntries: removedCacheEntries.sorted(),
             compilationCacheCompacted: compilationCacheCompacted,
+            compilationCacheExceededMaxSize: compilationCacheExceededMaxSize,
             reclaimedBytes: reclaimedBytes
         )
     }
@@ -880,6 +917,7 @@ public struct StoreManager: Sendable {
 
     private struct ActiveReferences {
         var checkoutFolderNames: Set<String> = []
+        var referencedIdentities: Set<String> = []
         var artifactKeys: Set<String> = []
         var prebuiltKeys: Set<String> = []
         var wildcardPrebuiltEntries: Set<String> = []
@@ -889,6 +927,7 @@ public struct StoreManager: Sendable {
 
     private struct ProjectReferences {
         var checkoutFolderNames: Set<String> = []
+        var referencedIdentities: Set<String> = []
         var artifactKeys: Set<String> = []
         var prebuiltKeys: Set<String> = []
         var wildcardPrebuiltEntries: Set<String> = []
@@ -904,6 +943,7 @@ public struct StoreManager: Sendable {
         for project in activeProjects {
             let projRefs = collectProjectReferences(for: project, fileManager: fileManager)
             combined.checkoutFolderNames.formUnion(projRefs.checkoutFolderNames)
+            combined.referencedIdentities.formUnion(projRefs.referencedIdentities)
             combined.artifactKeys.formUnion(projRefs.artifactKeys)
             combined.prebuiltKeys.formUnion(projRefs.prebuiltKeys)
             combined.wildcardPrebuiltEntries.formUnion(projRefs.wildcardPrebuiltEntries)
@@ -938,6 +978,7 @@ public struct StoreManager: Sendable {
             activePins.append(contentsOf: parsed.pins)
             for pin in parsed.pins {
                 let identity = pin.identity.lowercased()
+                refs.referencedIdentities.insert(sanitizeStoreComponent(identity))
                 if let revision = pin.revision, !revision.isEmpty {
                     let folder = sanitizeStoreComponent("\(identity)-\(revision)")
                     refs.checkoutFolderNames.insert(folder)
@@ -969,6 +1010,7 @@ public struct StoreManager: Sendable {
 
             for dep in ws.dependencies {
                 let identity = dep.packageRef.identity.lowercased()
+                refs.referencedIdentities.insert(sanitizeStoreComponent(identity))
                 if let rev = dep.state.checkoutState?.revision, !rev.isEmpty {
                     refs.checkoutFolderNames.insert(sanitizeStoreComponent("\(identity)-\(rev)"))
                 }
@@ -1196,60 +1238,68 @@ public struct StoreManager: Sendable {
     private func pruneCompilationCache(
         at rootURL: URL,
         cutoffDate: Date?,
+        allowAgeBasedWipe: Bool,
         explicitClean: Bool,
         maxCacheSizeBytes: UInt64?,
+        resetOnOverflow: Bool,
         dryRun: Bool,
         fileManager: FileManager
-    ) throws -> (removedPaths: [String], reclaimedBytes: UInt64, compacted: Bool) {
+    ) throws -> (removedPaths: [String], reclaimedBytes: UInt64, compacted: Bool, exceededMaxSize: Bool) {
         let contents = (try? fileManager.contentsOfDirectory(atPath: rootURL.path)) ?? []
         guard !contents.isEmpty else {
-            return ([], 0, false)
+            return ([], 0, false, false)
         }
 
         let totalBytes = DiagnosticsSupport.directorySizeBytes(at: rootURL, fileManager: fileManager)
-        let eligibleByAgeOrExplicit = explicitClean
-            || isCompilationCacheEligibleForPrune(rootURL, cutoffDate: cutoffDate, fileManager: fileManager)
+        let eligibleByAge = allowAgeBasedWipe
+            && isCompilationCacheEligibleForPrune(rootURL, cutoffDate: cutoffDate, fileManager: fileManager)
 
-        if eligibleByAgeOrExplicit {
+        if explicitClean || eligibleByAge {
             guard !dryRun else {
-                return ([rootURL.path], totalBytes, false)
+                return ([rootURL.path], totalBytes, false, false)
             }
 
             if tryCleanViaSwiftPMIfConfigured(cacheURL: rootURL, fileManager: fileManager) {
-                return ([rootURL.path], totalBytes, false)
+                return ([rootURL.path], totalBytes, false, false)
             }
 
             try removeDirectoryAtomicallyAndRecreate(at: rootURL, fileManager: fileManager)
-            return ([rootURL.path], totalBytes, false)
+            return ([rootURL.path], totalBytes, false, false)
         }
 
         guard let maxCacheSizeBytes, totalBytes > maxCacheSizeBytes else {
-            return ([], 0, false)
+            return ([], 0, false, false)
         }
 
         guard !dryRun else {
-            return ([rootURL.path], totalBytes, false)
+            return ([rootURL.path], resetOnOverflow ? totalBytes : 0, false, !resetOnOverflow)
         }
 
-        // First try non-destructive LLVM CAS garbage collection so hot objects stay intact when compaction suffices.
-        if tryCompactViaLLVMCASIfAvailable(cacheURL: rootURL) {
+        // First try non-destructive LLVM CAS garbage collection on actual CAS subdirectories (builtin/, generic/, etc.).
+        if tryCompactViaLLVMCASIfAvailable(cacheURL: rootURL, fileManager: fileManager) {
             let afterGCBytes = DiagnosticsSupport.directorySizeBytes(at: rootURL, fileManager: fileManager)
+            let reclaimed = totalBytes > afterGCBytes ? (totalBytes - afterGCBytes) : 0
             if afterGCBytes <= maxCacheSizeBytes {
-                let reclaimed = totalBytes > afterGCBytes ? (totalBytes - afterGCBytes) : 0
-                return (reclaimed > 0 ? [rootURL.path] : [], reclaimed, reclaimed > 0)
+                return (reclaimed > 0 ? [rootURL.path] : [], reclaimed, reclaimed > 0, false)
             }
+            if !resetOnOverflow {
+                // Preserve hot CAS entries rather than silently wiping the cache to 0 B.
+                return (reclaimed > 0 ? [rootURL.path] : [], reclaimed, reclaimed > 0, true)
+            }
+        } else if !resetOnOverflow {
+            return ([], 0, false, true)
         }
 
-        // Still over the cap (or llvm-cas --prune unavailable): atomically reset the CAS directory.
+        // Only reset atomically when resetOnOverflow is explicitly enabled.
         if tryCleanViaSwiftPMIfConfigured(cacheURL: rootURL, fileManager: fileManager) {
-            return ([rootURL.path], totalBytes, false)
+            return ([rootURL.path], totalBytes, false, false)
         }
 
         try removeDirectoryAtomicallyAndRecreate(at: rootURL, fileManager: fileManager)
-        return ([rootURL.path], totalBytes, false)
+        return ([rootURL.path], totalBytes, false, false)
     }
 
-    private func tryCompactViaLLVMCASIfAvailable(cacheURL: URL) -> Bool {
+    private func tryCompactViaLLVMCASIfAvailable(cacheURL: URL, fileManager: FileManager) -> Bool {
         if let compilationCachePruner {
             return compilationCachePruner(cacheURL, environment)
         }
@@ -1258,16 +1308,48 @@ public struct StoreManager: Sendable {
             return false
         }
 
-        let locator = ExecutableLocator(homeDirectory: homeDirectory)
-        let sanitizedEnv = locator.sanitizedEnvironment(from: environment)
-        guard let result = try? CommandExecutor.run(
-            executablePath: "/usr/bin/xcrun",
-            arguments: ["llvm-cas", "--cas", cacheURL.path, "--prune"],
-            environment: sanitizedEnv
-        ) else {
+        let dbURLs = discoverCASDatabaseDirectories(under: cacheURL, fileManager: fileManager)
+        guard !dbURLs.isEmpty else {
             return false
         }
-        return result.exitCode == 0
+
+        let locator = ExecutableLocator(homeDirectory: homeDirectory)
+        let sanitizedEnv = locator.sanitizedEnvironment(from: environment)
+        var anySucceeded = false
+        for dbURL in dbURLs {
+            if let result = try? CommandExecutor.run(
+                executablePath: "/usr/bin/xcrun",
+                arguments: ["llvm-cas", "--cas", dbURL.path, "--prune"],
+                environment: sanitizedEnv
+            ),
+               result.exitCode == 0 {
+                anySucceeded = true
+            }
+        }
+        return anySucceeded
+    }
+
+    /// Discovers actual LLVM CAS database directories under `rootURL`.
+    /// Xcode stores separate CAS databases under `builtin/` and `generic/`, while `swift build` may use `rootURL` directly.
+    private func discoverCASDatabaseDirectories(under rootURL: URL, fileManager: FileManager) -> [URL] {
+        var found: [URL] = []
+        let children = nonHiddenContents(of: rootURL, fileManager: fileManager)
+        for child in children where DiagnosticsSupport.isDirectory(atPath: child.path, fileManager: fileManager) {
+            if isCASDatabaseDirectory(child, fileManager: fileManager) {
+                found.append(child)
+            }
+        }
+        if found.isEmpty && isCASDatabaseDirectory(rootURL, fileManager: fileManager) {
+            found.append(rootURL)
+        }
+        return found
+    }
+
+    private func isCASDatabaseDirectory(_ url: URL, fileManager: FileManager) -> Bool {
+        let entries = (try? fileManager.contentsOfDirectory(atPath: url.path)) ?? []
+        return entries.contains { name in
+            name.hasPrefix("v1.") || name.hasPrefix("v4.") || name.hasPrefix("v9.")
+        }
     }
 
     private func tryCleanViaSwiftPMIfConfigured(cacheURL: URL, fileManager: FileManager) -> Bool {

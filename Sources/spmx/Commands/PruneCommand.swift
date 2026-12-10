@@ -31,9 +31,21 @@ struct PruneCommand: ParsableCommand {
 
     @Option(
         name: .long,
-        help: "Compact or clear the compilation cache if it exceeds this size (e.g. 500M, 1.5G, 2GB)."
+        help: "Compact the compilation cache via llvm-cas --prune if it exceeds this size (e.g. 500M, 1.5G, 2GB)."
     )
     var maxCacheSize: String?
+
+    @Flag(
+        name: .long,
+        help: "Reset the compilation cache atomically if compaction cannot bring it under --max-cache-size."
+    )
+    var resetOnOverflow: Bool = false
+
+    @Flag(
+        name: .long,
+        help: "CI preset: immediately prune unreferenced store entries (--older-than 0) while preserving active CAS compaction."
+    )
+    var ci: Bool = false
 
     @Option(
         name: .long,
@@ -82,6 +94,8 @@ struct PruneCommand: ParsableCommand {
             olderThan: olderThan,
             cleanCompilationCache: cleanCompilationCache,
             maxCacheSize: maxCacheSize,
+            resetOnOverflow: resetOnOverflow,
+            ciMode: ci,
             autoEvery: autoEvery,
             enableAuto: enableAuto,
             disableAuto: disableAuto,
@@ -225,6 +239,8 @@ enum PruneRunner {
         olderThan: Int,
         cleanCompilationCache: Bool = false,
         maxCacheSize: String? = nil,
+        resetOnOverflow: Bool = false,
+        ciMode: Bool = false,
         autoEvery: Int?,
         enableAuto: Bool,
         disableAuto: Bool,
@@ -276,7 +292,9 @@ enum PruneRunner {
                 dryRun: dryRun,
                 olderThanDays: olderThan,
                 cleanCompilationCache: cleanCompilationCache,
-                maxCompilationCacheBytes: parsedMaxCacheSize
+                maxCompilationCacheBytes: parsedMaxCacheSize,
+                resetCompilationCacheOnOverflow: resetOnOverflow,
+                ciMode: ciMode
             )
         )
 
@@ -291,7 +309,8 @@ enum PruneRunner {
         }
 
         let prefix = report.dryRun ? "\(style.dryRunBadge()) " : ""
-        print("\(prefix)\(style.heading(commandName)) \(style.gray("(older than \(olderThan) day(s))"))")
+        let scopeNote = ciMode ? "CI mode (all unreferenced)" : "older than \(olderThan) day(s)"
+        print("\(prefix)\(style.heading(commandName)) \(style.gray("(\(scopeNote))"))")
         print("")
         print("  \(style.gray("Missing projects removed:"))   \(style.primaryBold("\(report.removedMissingProjects.count)"))")
         for path in report.removedMissingProjects {
@@ -299,6 +318,10 @@ enum PruneRunner {
         }
         print("  \(style.gray("Unreferenced checkouts:"))     \(style.primaryBold("\(report.removedCheckouts.count)"))")
         for path in report.removedCheckouts {
+            print("    \(style.removeIcon) \(style.gray(path))")
+        }
+        print("  \(style.gray("Unreferenced repositories:"))  \(style.primaryBold("\(report.removedRepositories.count)"))")
+        for path in report.removedRepositories {
             print("    \(style.removeIcon) \(style.gray(path))")
         }
         print("  \(style.gray("Unreferenced artifacts:"))     \(style.primaryBold("\(report.removedArtifacts.count)"))")
@@ -313,6 +336,9 @@ enum PruneRunner {
         print("  \(style.gray("Compilation cache entries:"))  \(style.primaryBold("\(report.removedCompilationCacheEntries.count)"))")
         for path in report.removedCompilationCacheEntries {
             print("    \(style.removeIcon) \(style.gray(path + cacheLabel))")
+        }
+        if report.compilationCacheExceededMaxSize {
+            print("  \(style.warningIcon) \(style.yellow("Compilation cache remains above --max-cache-size after compaction; hot cache preserved (pass --reset-on-overflow or --clean-compilation-cache to reset)."))")
         }
         print("")
         let verb = report.dryRun ? "Would reclaim" : "Reclaimed"
