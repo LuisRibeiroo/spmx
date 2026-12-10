@@ -7,7 +7,15 @@ Xcode 16 and Swift 6 can cache compiler output in a content-addressed store (LLV
 
 When the active toolchain supports it, the `xcodebuild` and `swift` shims turn caching on and point it at `~/.spmx/compilation-cache`, so an object already compiled for one worktree can be reused by another. This needs no change to `project.pbxproj` or any `Package.swift`.
 
-The shim injects, for example, `COMPILATION_CACHE_ENABLE_CACHING=YES` and `COMPILATION_CACHE_ENABLE_PLUGIN_CACHING=YES`. It does not override flags you pass yourself.
+The shim injects, for example, `COMPILATION_CACHE_ENABLE_CACHING=YES`, `COMPILATION_CACHE_ENABLE_PLUGIN_CACHING=YES`, and `COMPILATION_CACHE_CAS_PATH=...` (plus `COMPILATION_CACHE_LIMIT_SIZE` when `SPMX_COMPILATION_CACHE_SIZE_LIMIT` is set). It does not override flags you pass yourself.
+
+## Bounding and cleaning the cache
+
+- Set `SPMX_COMPILATION_CACHE_DIR` to relocate the cache directory (for example, into a CI cache path).
+- Set `SPMX_COMPILATION_CACHE_SIZE_LIMIT` (e.g. `2G`) to pass a disk size cap to `xcodebuild` and `swift`.
+- Run [`spmx prune`](/docs/commands/prune) (`spmx store prune`):
+  - By default, `prune` never deletes individual files inside an active LLVM CAS; it clears the CAS atomically as a whole unit only when all entries are older than `--older-than` (or when `--clean-compilation-cache` is passed).
+  - Pass `--max-cache-size <size>` (for example `spmx prune --max-cache-size 2G`) to compact via `llvm-cas --prune` first and fall back to an atomic reset if it still exceeds the limit.
 
 ## Turning it off
 
@@ -21,5 +29,3 @@ SPMX_NO_COMPILE_CACHE=1 xcodebuild -scheme App build
 spmx doctor    # reports whether the active Swift supports LLVM CAS
 spmx status    # shows whether the cache is enabled for this project
 ```
-
-The cache is trimmed by [`spmx store prune`](/docs/commands/store), which removes files older than the age you choose.

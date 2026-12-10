@@ -31,12 +31,14 @@ spmx store status --json
 
 ### `spmx store prune` (`spmx prune`)
 
-Removes missing project registrations, unreferenced store entries, and old compilation cache files, or configures opt-in automatic prune reminders via `spmx prune auto <enable|disable|status>`. Also available directly as [`spmx prune`](/docs/commands/prune).
+Removes missing project registrations, unreferenced store entries, and stale or oversized compilation caches, or configures opt-in automatic prune reminders via `spmx prune auto <enable|disable|status>`. Also available directly as [`spmx prune`](/docs/commands/prune).
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--dry-run` | `false` | Preview removals and reclaimable bytes without deleting anything. |
-| `--older-than <days>` | `30` | Only prune unreferenced entries and cache files older than this many days (`0` prunes all unreferenced). |
+| `--older-than <days>` | `30` | Only prune unreferenced entries and an inactive CAS older than this many days (`0` prunes all unreferenced). |
+| `--clean-compilation-cache` | `false` | Explicitly clear the entire compilation cache directory regardless of age. |
+| `--max-cache-size <size>` | — | Compact the compilation cache via `llvm-cas --prune` (or reset atomically if still over the limit, e.g. `500M`, `1.5G`, `2GiB`). |
 | `--auto-every <days>` | `30` | Configure the automatic prune reminder interval in days (`0` disables). |
 | `--enable-auto` | `false` | Enable automatic prune reminders on explicit `spmx` commands. |
 | `--disable-auto` | `false` | Disable automatic prune reminders. |

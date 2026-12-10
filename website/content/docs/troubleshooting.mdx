@@ -47,10 +47,25 @@ SPMX_NO_COMPILE_CACHE=1 xcodebuild ...
 SPMX_VERBOSE=1 flutter run          # print what the shim is doing
 ```
 
-## The store is large
+## The store or compilation cache is large
 
 ```bash
 spmx store status
 spmx store prune --dry-run
 spmx store prune --older-than 7
+```
+
+`--older-than <days>` removes unreferenced package entries older than `<days>`, while `~/.spmx/compilation-cache` is pruned **atomically as a whole unit** (partial LLVM CAS files are never deleted by date). If any file in the compilation cache was written within the `--older-than` window, `spmx store prune --older-than 7` leaves the active CAS untouched.
+
+To compact or cap `~/.spmx/compilation-cache` on an active machine or CI runner:
+
+```bash
+# Compact via `llvm-cas --prune` (or reset atomically if still over 2G)
+spmx store prune --max-cache-size 2G
+
+# Clear the entire compilation cache directory immediately
+spmx store prune --clean-compilation-cache
+
+# Cap compilation cache growth during xcodebuild / swift builds
+export SPMX_COMPILATION_CACHE_SIZE_LIMIT=2G
 ```
