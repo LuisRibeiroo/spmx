@@ -194,6 +194,18 @@ struct StoreCommand: ParsableCommand {
         )
         var olderThan: Int = 30
 
+        @Flag(
+            name: .long,
+            help: "Explicitly clear the entire compilation cache directory."
+        )
+        var cleanCompilationCache: Bool = false
+
+        @Option(
+            name: .long,
+            help: "Compact or clear the compilation cache if it exceeds this size (e.g. 500M, 1.5G, 2GB)."
+        )
+        var maxCacheSize: String?
+
         @Option(
             name: .long,
             help: "Configure the automatic prune reminder interval in days (default: 30; 0 disables)."
@@ -227,6 +239,7 @@ struct StoreCommand: ParsableCommand {
         func validate() throws {
             try PruneRunner.validate(
                 olderThan: olderThan,
+                maxCacheSize: maxCacheSize,
                 autoEvery: autoEvery,
                 enableAuto: enableAuto,
                 disableAuto: disableAuto
@@ -238,6 +251,8 @@ struct StoreCommand: ParsableCommand {
                 commandName: "spmx store prune",
                 dryRun: dryRun,
                 olderThan: olderThan,
+                cleanCompilationCache: cleanCompilationCache,
+                maxCacheSize: maxCacheSize,
                 autoEvery: autoEvery,
                 enableAuto: enableAuto,
                 disableAuto: disableAuto,

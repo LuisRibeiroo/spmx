@@ -892,6 +892,45 @@ struct ShimDispatcherTests {
         #expect(explicitCacheOutcome.forwardedArguments.filter { $0.hasPrefix("COMPILATION_CACHE_") } == [
             "COMPILATION_CACHE_ENABLE_CACHING=NO"
         ])
+
+        // SPMX_COMPILATION_CACHE_SIZE_LIMIT injects COMPILATION_CACHE_LIMIT_SIZE on xcodebuild
+        let sizedOutcome = try dispatcher.dispatch(
+            argv0: "xcodebuild",
+            arguments: [
+                "-workspace", workspaceURL.path,
+                "-scheme", "SampleApp",
+                "-derivedDataPath", derivedDataDir.path,
+                "build"
+            ],
+            workingDirectory: projectDir.path,
+            environment: [
+                "PATH": binDir.path,
+                CompilationCacheConfig.sizeLimitEnvironmentKey: "2G"
+            ]
+        )
+        #expect(sizedOutcome.injectedCompilationCache == true)
+        #expect(sizedOutcome.forwardedArguments.contains("COMPILATION_CACHE_LIMIT_SIZE=2G"))
+
+        // Explicit COMPILATION_CACHE_LIMIT_SIZE suppresses duplicate injection
+        let explicitLimitOutcome = try dispatcher.dispatch(
+            argv0: "xcodebuild",
+            arguments: [
+                "-workspace", workspaceURL.path,
+                "-scheme", "SampleApp",
+                "-derivedDataPath", derivedDataDir.path,
+                "COMPILATION_CACHE_LIMIT_SIZE=4G",
+                "build"
+            ],
+            workingDirectory: projectDir.path,
+            environment: [
+                "PATH": binDir.path,
+                CompilationCacheConfig.sizeLimitEnvironmentKey: "2G"
+            ]
+        )
+        #expect(explicitLimitOutcome.injectedCompilationCache == false)
+        #expect(explicitLimitOutcome.forwardedArguments.filter { $0.hasPrefix("COMPILATION_CACHE_") } == [
+            "COMPILATION_CACHE_LIMIT_SIZE=4G"
+        ])
     }
 
     // MARK: - Swift Shim

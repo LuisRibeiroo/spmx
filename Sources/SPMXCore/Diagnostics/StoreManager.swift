@@ -167,17 +167,20 @@ public struct PruneOptions: Sendable, Equatable {
     public var dryRun: Bool
     public var olderThanDays: Int
     public var cleanCompilationCache: Bool
+    public var maxCompilationCacheBytes: UInt64?
     public var now: Date
 
     public init(
         dryRun: Bool = false,
         olderThanDays: Int = 30,
         cleanCompilationCache: Bool = false,
+        maxCompilationCacheBytes: UInt64? = nil,
         now: Date = Date()
     ) {
         self.dryRun = dryRun
         self.olderThanDays = olderThanDays
         self.cleanCompilationCache = cleanCompilationCache
+        self.maxCompilationCacheBytes = maxCompilationCacheBytes
         self.now = now
     }
 }
@@ -190,6 +193,7 @@ public struct PruneReport: Sendable, Equatable, Codable {
     public let removedArtifacts: [String]
     public let removedPrebuilts: [String]
     public let removedCompilationCacheEntries: [String]
+    public let compilationCacheCompacted: Bool
     public let reclaimedBytes: UInt64
 
     public var totalRemovedCount: Int {
@@ -207,6 +211,7 @@ public struct PruneReport: Sendable, Equatable, Codable {
         removedArtifacts: [String],
         removedPrebuilts: [String],
         removedCompilationCacheEntries: [String],
+        compilationCacheCompacted: Bool = false,
         reclaimedBytes: UInt64
     ) {
         self.dryRun = dryRun
@@ -215,6 +220,7 @@ public struct PruneReport: Sendable, Equatable, Codable {
         self.removedArtifacts = removedArtifacts
         self.removedPrebuilts = removedPrebuilts
         self.removedCompilationCacheEntries = removedCompilationCacheEntries
+        self.compilationCacheCompacted = compilationCacheCompacted
         self.reclaimedBytes = reclaimedBytes
     }
 }
@@ -256,6 +262,8 @@ public enum AutoPrunePromptOutcome: Sendable, Equatable {
 
 /// Manages inspection and garbage collection for the global `spmx` store and compilation cache.
 public struct StoreManager: Sendable {
+    public typealias CompilationCachePruner = @Sendable (_ cacheURL: URL, _ environment: [String: String]) -> Bool
+
     public static let compilationCacheEnvironmentKey = "SPMX_COMPILATION_CACHE_DIR"
 
     public let store: GlobalStore
@@ -264,6 +272,7 @@ public struct StoreManager: Sendable {
     private let environment: [String: String]
     private let swiftExecutablePath: String?
     private let swiftCommandRunner: SwiftBuildCacheCLI.CommandRunner?
+    private let compilationCachePruner: CompilationCachePruner?
 
     public init(
         store: GlobalStore = GlobalStore(),
@@ -271,17 +280,24 @@ public struct StoreManager: Sendable {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         swiftExecutablePath: String? = nil,
-        swiftCommandRunner: SwiftBuildCacheCLI.CommandRunner? = nil
+        swiftCommandRunner: SwiftBuildCacheCLI.CommandRunner? = nil,
+        compilationCachePruner: CompilationCachePruner? = nil
     ) {
         self.store = store
         self.homeDirectory = homeDirectory.standardizedFileURL
         self.environment = environment
         self.swiftExecutablePath = swiftExecutablePath
         self.swiftCommandRunner = swiftCommandRunner
+        self.compilationCachePruner = compilationCachePruner
         self.compilationCacheURL = (
             compilationCacheURL
                 ?? Self.defaultCompilationCacheURL(environment: environment, homeDirectory: homeDirectory)
         ).standardizedFileURL
+    }
+
+    /// Parses a human-readable positive byte size such as `500M`, `1.5G`, `2GB`, or `1500MiB`.
+    public static func parseByteSize(_ raw: String) -> UInt64? {
+        DiagnosticsSupport.parseByteSize(raw)
     }
 
     /// Resolves `~/.spmx/compilation-cache` (or `SPMX_COMPILATION_CACHE_DIR` when set).
@@ -517,6 +533,7 @@ public struct StoreManager: Sendable {
         var removedArtifacts: [String] = []
         var removedPrebuilts: [String] = []
         var removedCacheEntries: [String] = []
+        var compilationCacheCompacted = false
         var reclaimedBytes: UInt64 = 0
 
         // 1. Prune unreferenced checkouts
@@ -570,16 +587,18 @@ public struct StoreManager: Sendable {
             }
         }
 
-        // 4. Prune compilation-cache atomically as a whole unit (never delete partial LLVM CAS files)
+        // 4. Prune compilation-cache atomically as a whole unit (or compact via llvm-cas when enforcing max size)
         if DiagnosticsSupport.isDirectory(atPath: compilationCacheURL.path, fileManager: fileManager) {
             let cacheResult = try pruneCompilationCache(
                 at: compilationCacheURL,
                 cutoffDate: cutoffDate,
                 explicitClean: options.cleanCompilationCache,
+                maxCacheSizeBytes: options.maxCompilationCacheBytes,
                 dryRun: options.dryRun,
                 fileManager: fileManager
             )
             removedCacheEntries = cacheResult.removedPaths
+            compilationCacheCompacted = cacheResult.compacted
             reclaimedBytes += cacheResult.reclaimedBytes
         }
 
@@ -590,6 +609,7 @@ public struct StoreManager: Sendable {
             removedArtifacts: removedArtifacts.sorted(),
             removedPrebuilts: removedPrebuilts.sorted(),
             removedCompilationCacheEntries: removedCacheEntries.sorted(),
+            compilationCacheCompacted: compilationCacheCompacted,
             reclaimedBytes: reclaimedBytes
         )
     }
@@ -1177,31 +1197,77 @@ public struct StoreManager: Sendable {
         at rootURL: URL,
         cutoffDate: Date?,
         explicitClean: Bool,
+        maxCacheSizeBytes: UInt64?,
         dryRun: Bool,
         fileManager: FileManager
-    ) throws -> (removedPaths: [String], reclaimedBytes: UInt64) {
+    ) throws -> (removedPaths: [String], reclaimedBytes: UInt64, compacted: Bool) {
         let contents = (try? fileManager.contentsOfDirectory(atPath: rootURL.path)) ?? []
         guard !contents.isEmpty else {
-            return ([], 0)
-        }
-
-        let isEligible = explicitClean
-            || isCompilationCacheEligibleForPrune(rootURL, cutoffDate: cutoffDate, fileManager: fileManager)
-        guard isEligible else {
-            return ([], 0)
+            return ([], 0, false)
         }
 
         let totalBytes = DiagnosticsSupport.directorySizeBytes(at: rootURL, fileManager: fileManager)
-        guard !dryRun else {
-            return ([rootURL.path], totalBytes)
+        let eligibleByAgeOrExplicit = explicitClean
+            || isCompilationCacheEligibleForPrune(rootURL, cutoffDate: cutoffDate, fileManager: fileManager)
+
+        if eligibleByAgeOrExplicit {
+            guard !dryRun else {
+                return ([rootURL.path], totalBytes, false)
+            }
+
+            if tryCleanViaSwiftPMIfConfigured(cacheURL: rootURL, fileManager: fileManager) {
+                return ([rootURL.path], totalBytes, false)
+            }
+
+            try removeDirectoryAtomicallyAndRecreate(at: rootURL, fileManager: fileManager)
+            return ([rootURL.path], totalBytes, false)
         }
 
+        guard let maxCacheSizeBytes, totalBytes > maxCacheSizeBytes else {
+            return ([], 0, false)
+        }
+
+        guard !dryRun else {
+            return ([rootURL.path], totalBytes, false)
+        }
+
+        // First try non-destructive LLVM CAS garbage collection so hot objects stay intact when compaction suffices.
+        if tryCompactViaLLVMCASIfAvailable(cacheURL: rootURL) {
+            let afterGCBytes = DiagnosticsSupport.directorySizeBytes(at: rootURL, fileManager: fileManager)
+            if afterGCBytes <= maxCacheSizeBytes {
+                let reclaimed = totalBytes > afterGCBytes ? (totalBytes - afterGCBytes) : 0
+                return (reclaimed > 0 ? [rootURL.path] : [], reclaimed, reclaimed > 0)
+            }
+        }
+
+        // Still over the cap (or llvm-cas --prune unavailable): atomically reset the CAS directory.
         if tryCleanViaSwiftPMIfConfigured(cacheURL: rootURL, fileManager: fileManager) {
-            return ([rootURL.path], totalBytes)
+            return ([rootURL.path], totalBytes, false)
         }
 
         try removeDirectoryAtomicallyAndRecreate(at: rootURL, fileManager: fileManager)
-        return ([rootURL.path], totalBytes)
+        return ([rootURL.path], totalBytes, false)
+    }
+
+    private func tryCompactViaLLVMCASIfAvailable(cacheURL: URL) -> Bool {
+        if let compilationCachePruner {
+            return compilationCachePruner(cacheURL, environment)
+        }
+
+        guard homeDirectory.path == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path else {
+            return false
+        }
+
+        let locator = ExecutableLocator(homeDirectory: homeDirectory)
+        let sanitizedEnv = locator.sanitizedEnvironment(from: environment)
+        guard let result = try? CommandExecutor.run(
+            executablePath: "/usr/bin/xcrun",
+            arguments: ["llvm-cas", "--cas", cacheURL.path, "--prune"],
+            environment: sanitizedEnv
+        ) else {
+            return false
+        }
+        return result.exitCode == 0
     }
 
     private func tryCleanViaSwiftPMIfConfigured(cacheURL: URL, fileManager: FileManager) -> Bool {
@@ -1430,6 +1496,55 @@ enum DiagnosticsSupport {
         formatter.countStyle = .file
         formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
         return formatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
+    }
+
+    static func parseByteSize(_ raw: String) -> UInt64? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let numberPart = trimmed.prefix { $0.isNumber || $0 == "." }
+        let unitPart = trimmed.dropFirst(numberPart.count)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        guard !numberPart.isEmpty,
+              numberPart.filter({ $0 == "." }).count <= 1,
+              let number = Double(numberPart),
+              number.isFinite,
+              number > 0
+        else {
+            return nil
+        }
+
+        let multiplier: Double
+        switch unitPart {
+        case "", "b", "byte", "bytes":
+            multiplier = 1
+        case "k", "kb":
+            multiplier = 1_000
+        case "m", "mb":
+            multiplier = 1_000_000
+        case "g", "gb":
+            multiplier = 1_000_000_000
+        case "t", "tb":
+            multiplier = 1_000_000_000_000
+        case "kib":
+            multiplier = 1_024
+        case "mib":
+            multiplier = 1_048_576
+        case "gib":
+            multiplier = 1_073_741_824
+        case "tib":
+            multiplier = 1_099_511_627_776
+        default:
+            return nil
+        }
+
+        let scaled = (number * multiplier).rounded()
+        guard scaled.isFinite, scaled >= 1, scaled < Double(UInt64.max) else {
+            return nil
+        }
+        return UInt64(scaled)
     }
 
     private static func extractVersion(from text: String, pattern: String) -> SemanticVersion? {

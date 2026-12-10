@@ -745,8 +745,108 @@ struct StoreAndDoctorTests {
         try Data(repeating: 0xCC, count: 1200).write(to: blobA)
         let explicitReport = try manager.prune(options: PruneOptions(dryRun: false, olderThanDays: 30, cleanCompilationCache: true, now: now))
         #expect(explicitReport.removedCompilationCacheEntries == [cacheRoot.standardizedFileURL.path])
+        #expect(explicitReport.compilationCacheCompacted == false)
         #expect(explicitReport.reclaimedBytes == 1200)
         #expect(!FileManager.default.fileExists(atPath: blobA.path))
+    }
+
+    @Test("StoreManager.parseByteSize parses SI and IEC units and rejects invalid values")
+    func parseByteSizeValidation() {
+        #expect(StoreManager.parseByteSize("500M") == 500_000_000)
+        #expect(StoreManager.parseByteSize("1.5G") == 1_500_000_000)
+        #expect(StoreManager.parseByteSize("2GB") == 2_000_000_000)
+        #expect(StoreManager.parseByteSize("2GiB") == 2 * 1_024 * 1_024 * 1_024)
+        #expect(StoreManager.parseByteSize("1024K") == 1_024_000)
+        #expect(StoreManager.parseByteSize("4096") == 4_096)
+
+        #expect(StoreManager.parseByteSize("") == nil)
+        #expect(StoreManager.parseByteSize("0") == nil)
+        #expect(StoreManager.parseByteSize("0G") == nil)
+        #expect(StoreManager.parseByteSize("-2G") == nil)
+        #expect(StoreManager.parseByteSize("invalid") == nil)
+        #expect(StoreManager.parseByteSize("10X") == nil)
+    }
+
+    @Test("StoreManager.prune enforces maxCompilationCacheBytes via llvm-cas compaction first and atomic fallback")
+    func storePruneMaxCacheSizeCompactionAndFallback() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let storeRoot = tmp.appendingPathComponent(".spmx/store")
+        let cacheRoot = tmp.appendingPathComponent(".spmx/compilation-cache")
+        let store = GlobalStore(rootURL: storeRoot)
+        try store.ensureLayout()
+
+        let casDir = cacheRoot.appendingPathComponent("cas")
+        try FileManager.default.createDirectory(at: casDir, withIntermediateDirectories: true)
+        let hotBlob = casDir.appendingPathComponent("hot-blob")
+        let staleBlob = casDir.appendingPathComponent("stale-blob")
+        try Data(repeating: 0x11, count: 1_000).write(to: hotBlob)
+        try Data(repeating: 0x22, count: 3_000).write(to: staleBlob)
+
+        let now = Date()
+
+        // 1. Under limit -> CAS untouched
+        let underLimitManager = StoreManager(
+            store: store,
+            compilationCacheURL: cacheRoot,
+            homeDirectory: tmp,
+            compilationCachePruner: { _, _ in
+                Issue.record("Pruner should not be invoked when CAS is under maxCompilationCacheBytes")
+                return false
+            }
+        )
+        let underLimitReport = try underLimitManager.prune(
+            options: PruneOptions(dryRun: false, olderThanDays: 30, maxCompilationCacheBytes: 5_000, now: now)
+        )
+        #expect(underLimitReport.removedCompilationCacheEntries.isEmpty)
+        #expect(underLimitReport.compilationCacheCompacted == false)
+        #expect(underLimitReport.reclaimedBytes == 0)
+
+        // 2. Over limit with dry-run -> previews without invoking pruner or deleting files
+        let dryOverReport = try underLimitManager.prune(
+            options: PruneOptions(dryRun: true, olderThanDays: 30, maxCompilationCacheBytes: 2_000, now: now)
+        )
+        #expect(dryOverReport.removedCompilationCacheEntries == [cacheRoot.standardizedFileURL.path])
+        #expect(dryOverReport.reclaimedBytes == 4_000)
+        #expect(FileManager.default.fileExists(atPath: staleBlob.path))
+
+        // 3. Over limit where llvm-cas compaction brings size under cap -> preserves hot blob
+        let compactingManager = StoreManager(
+            store: store,
+            compilationCacheURL: cacheRoot,
+            homeDirectory: tmp,
+            compilationCachePruner: { url, _ in
+                try? FileManager.default.removeItem(at: url.appendingPathComponent("cas/stale-blob"))
+                return true
+            }
+        )
+        let compactedReport = try compactingManager.prune(
+            options: PruneOptions(dryRun: false, olderThanDays: 30, maxCompilationCacheBytes: 2_000, now: now)
+        )
+        #expect(compactedReport.removedCompilationCacheEntries == [cacheRoot.standardizedFileURL.path])
+        #expect(compactedReport.compilationCacheCompacted == true)
+        #expect(compactedReport.reclaimedBytes == 3_000)
+        #expect(FileManager.default.fileExists(atPath: hotBlob.path))
+        #expect(!FileManager.default.fileExists(atPath: staleBlob.path))
+
+        // 4. Over limit where compaction is insufficient -> falls back to atomic reset
+        try Data(repeating: 0x33, count: 2_500).write(to: staleBlob)
+        let insufficientManager = StoreManager(
+            store: store,
+            compilationCacheURL: cacheRoot,
+            homeDirectory: tmp,
+            compilationCachePruner: { _, _ in true }
+        )
+        let resetReport = try insufficientManager.prune(
+            options: PruneOptions(dryRun: false, olderThanDays: 30, maxCompilationCacheBytes: 2_000, now: now)
+        )
+        #expect(resetReport.removedCompilationCacheEntries == [cacheRoot.standardizedFileURL.path])
+        #expect(resetReport.compilationCacheCompacted == false)
+        #expect(resetReport.reclaimedBytes == 3_500)
+        #expect(FileManager.default.fileExists(atPath: cacheRoot.path))
+        #expect(!FileManager.default.fileExists(atPath: hotBlob.path))
+        #expect(!FileManager.default.fileExists(atPath: staleBlob.path))
     }
 
     @Test("DoctorDiagnostics details xcodebuild vs Swift SE-0547 and warns on divergent global build-cache path")

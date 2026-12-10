@@ -31,6 +31,12 @@ struct PruneCommand: ParsableCommand {
 
     @Option(
         name: .long,
+        help: "Compact or clear the compilation cache if it exceeds this size (e.g. 500M, 1.5G, 2GB)."
+    )
+    var maxCacheSize: String?
+
+    @Option(
+        name: .long,
         help: "Configure the automatic prune reminder interval in days (default: 30; 0 disables)."
     )
     var autoEvery: Int?
@@ -62,6 +68,7 @@ struct PruneCommand: ParsableCommand {
     func validate() throws {
         try PruneRunner.validate(
             olderThan: olderThan,
+            maxCacheSize: maxCacheSize,
             autoEvery: autoEvery,
             enableAuto: enableAuto,
             disableAuto: disableAuto
@@ -74,6 +81,7 @@ struct PruneCommand: ParsableCommand {
             dryRun: dryRun,
             olderThan: olderThan,
             cleanCompilationCache: cleanCompilationCache,
+            maxCacheSize: maxCacheSize,
             autoEvery: autoEvery,
             enableAuto: enableAuto,
             disableAuto: disableAuto,
@@ -189,12 +197,19 @@ struct PruneAutoCommand: ParsableCommand {
 enum PruneRunner {
     static func validate(
         olderThan: Int,
+        maxCacheSize: String? = nil,
         autoEvery: Int?,
         enableAuto: Bool,
         disableAuto: Bool
     ) throws {
         if olderThan < 0 {
             throw ValidationError("--older-than must be zero or greater.")
+        }
+        if let maxCacheSize {
+            let trimmed = maxCacheSize.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, StoreManager.parseByteSize(trimmed) != nil else {
+                throw ValidationError("Invalid --max-cache-size '\(maxCacheSize)'. Use a positive size such as 500M, 1.5G, or 2GB.")
+            }
         }
         if let autoEvery, autoEvery < 0 {
             throw ValidationError("--auto-every must be zero or greater.")
@@ -209,6 +224,7 @@ enum PruneRunner {
         dryRun: Bool,
         olderThan: Int,
         cleanCompilationCache: Bool = false,
+        maxCacheSize: String? = nil,
         autoEvery: Int?,
         enableAuto: Bool,
         disableAuto: Bool,
@@ -253,12 +269,14 @@ enum PruneRunner {
             return
         }
 
+        let parsedMaxCacheSize = maxCacheSize.flatMap { StoreManager.parseByteSize($0) }
         let startedAt = Date()
         let report = try manager.prune(
             options: PruneOptions(
                 dryRun: dryRun,
                 olderThanDays: olderThan,
-                cleanCompilationCache: cleanCompilationCache
+                cleanCompilationCache: cleanCompilationCache,
+                maxCompilationCacheBytes: parsedMaxCacheSize
             )
         )
 
@@ -291,9 +309,10 @@ enum PruneRunner {
         for path in report.removedPrebuilts {
             print("    \(style.removeIcon) \(style.gray(path))")
         }
+        let cacheLabel = report.compilationCacheCompacted ? " (compacted)" : ""
         print("  \(style.gray("Compilation cache entries:"))  \(style.primaryBold("\(report.removedCompilationCacheEntries.count)"))")
         for path in report.removedCompilationCacheEntries {
-            print("    \(style.removeIcon) \(style.gray(path))")
+            print("    \(style.removeIcon) \(style.gray(path + cacheLabel))")
         }
         print("")
         let verb = report.dryRun ? "Would reclaim" : "Reclaimed"

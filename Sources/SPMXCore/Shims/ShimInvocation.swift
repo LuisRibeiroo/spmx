@@ -96,11 +96,15 @@ public struct CompilationCacheConfig: Equatable, Sendable {
 
     /// Build settings arguments injected into `xcodebuild` build actions on Xcode 16+.
     public var xcodebuildArguments: [String] {
-        [
+        var args = [
             "COMPILATION_CACHE_ENABLE_CACHING=YES",
             "COMPILATION_CACHE_ENABLE_PLUGIN_CACHING=YES",
             "COMPILATION_CACHE_CAS_PATH=\(cacheDirectory.path)"
         ]
+        if let sizeLimit, !sizeLimit.isEmpty {
+            args.append("COMPILATION_CACHE_LIMIT_SIZE=\(sizeLimit)")
+        }
+        return args
     }
 
     /// Parses boolean-style environment flags (`1`, `true`, `yes`).
