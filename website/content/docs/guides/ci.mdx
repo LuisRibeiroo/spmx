@@ -1,38 +1,58 @@
 ---
 title: Continuous integration
-description: Reuse the store and compilation cache between CI jobs, keep cache size bounded, or bypass spmx when you need a vanilla build.
+description: Reuse the store and compilation cache between CI jobs, keep the Xcode hook and shims active across steps, measure hit rate, and keep cache size bounded.
 ---
 
 spmx is useful in CI whenever jobs run on the same machine or restore a cache between runs.
 
-## Cache the store and compilation cache
+## Keep the Xcode hook and shims active across steps
 
-Point both the package store and the LLVM compilation cache at directories your CI can save and restore, and cap compilation cache growth:
+In CI, two pieces ensure every build and archive step actually uses spmx:
+
+1. **Persist `~/.spmx/shims` in `PATH` across all steps:** A plain `export PATH=...` inside a script step only affects that subshell. Persist `$HOME/.spmx/shims:$HOME/.spmx/bin` globally for later steps (such as `flutter build` and `xcodebuild archive` / `xcode-archive`), or those steps will invoke `/usr/bin/xcodebuild` directly and bypass hydration, harvest, and `COMPILATION_CACHE_*` flags.
+2. **Keep the Xcode hook active (`spmx hooks enable --global`):** Leaving the global hook enabled ensures any `git checkout` or `git worktree` step (as well as Xcode invocations that do not inherit your shell `PATH`) pre-hydrates `SourcePackages` before the build, which directly affects dependency resolution and build behavior.
 
 ```bash
-export SPMX_STORE_DIR="$HOME/spmx-store"                        # restore/save on Package.resolved key
+export SPMX_STORE_DIR="$HOME/spmx-store"                        # restore/save on exact Package.resolved key
 export SPMX_COMPILATION_CACHE_DIR="$HOME/spmx-compilation-cache" # default: ~/.spmx/compilation-cache
 export SPMX_COMPILATION_CACHE_SIZE_LIMIT="2G"                    # forward size cap to xcodebuild / swift
 
 curl -fsSL https://get.spmx.io | sh -s -- --no-modify-path
 export PATH="$HOME/.spmx/shims:$HOME/.spmx/bin:$PATH"
 
-xcodebuild -workspace App.xcworkspace -scheme App build
+# Keep the Xcode/Git hook active so checkouts/worktrees and Xcode builds stay hydrated
+spmx hooks enable --global
 
-# Optional: compact (via llvm-cas --prune) or reset if the CAS still exceeds the cap before saving CI cache
-spmx prune --max-cache-size 2G
+# Persist PATH across CI steps (example for Bitrise and GitHub Actions)
+# Bitrise: envman add --key PATH --value "$HOME/.spmx/shims:$HOME/.spmx/bin:$PATH"
+# GitHub Actions: echo "$HOME/.spmx/shims:$HOME/.spmx/bin" >> "$GITHUB_PATH"
+
+which xcodebuild   # should print ~/.spmx/shims/xcodebuild
+xcodebuild -workspace App.xcworkspace -scheme App build
 ```
+
+Set `SPMX_VERBOSE=1` if you want each `xcodebuild` / `flutter` / `swift` step to log shim hydration and injected `COMPILATION_CACHE_*` flags.
 
 The store and the workspace must be on the same APFS volume for zero-copy clones; on a different volume spmx falls back to copying.
 
-To pin a version, set `SPMX_VERSION`, for example `SPMX_VERSION=v0.1.0`.
+To pin a version, set `SPMX_VERSION`, for example `SPMX_VERSION=v0.2.7`.
 
 ## Cache keys and Bitrise / CI providers
 
-Provider-specific SPM steps (such as Bitrise's `restore-spm-cache` and `save-spm-cache`) only cache Xcode's default `SourcePackages` directory. To reuse spmx across ephemeral CI runners, use your provider's generic key-based cache steps (`restore-cache` / `save-cache`) for:
+Provider-specific SPM steps (such as Bitrise's `restore-spm-cache` and `save-spm-cache`) only cache Xcode's default `SourcePackages` directory. To reuse spmx across ephemeral CI runners, use your provider's generic key-based cache steps (`restore-cache` / `save-cache`) with **exact keys**:
 
-- **`SPMX_STORE_DIR` (`~/.spmx/store`):** key on your `Package.resolved` checksum(s). Size stays stable unless dependencies change.
-- **`SPMX_COMPILATION_CACHE_DIR` (`~/.spmx/compilation-cache`):** use a separate cache key rotated periodically (for example, Xcode version + week/month). Because LLVM CAS is append-only across commits, pair it with `SPMX_COMPILATION_CACHE_SIZE_LIMIT` during the build and `spmx prune --max-cache-size <size>` before saving the cache.
+- **`SPMX_STORE_DIR` (`~/.spmx/store`):** key on your `Package.resolved` checksum(s) **without** prefix fallback so old revisions do not accumulate in restored archives. If you do restore via a prefix fallback, run `spmx prune --ci` before saving to remove unreferenced checkouts, bare repositories, artifacts, and prebuilts immediately regardless of file `mtime` (without wiping the compilation cache).
+- **`SPMX_COMPILATION_CACHE_DIR` (`~/.spmx/compilation-cache`):** use a separate, periodically rotated exact key (for example, Xcode build version + week) without cross-week fallback keys. Set `SPMX_COMPILATION_CACHE_SIZE_LIMIT="2G"` (normalized automatically to integer `K`/`M`/`G`/`T` for `xcodebuild`) and optionally run `spmx prune --max-cache-size 2G` to compact `builtin/` and `generic/` CAS databases via `llvm-cas --prune` without wiping hot entries.
+
+## Measure hit rate before keeping compilation cache enabled
+
+Because Xcode runs `ValidateCAS` on restored caches at build start and writes new objects on every miss, a low hit rate can make warm builds slower than cold builds. Turn on diagnostic remarks to verify your project's actual hit rate in CI logs:
+
+```bash
+export SPMX_COMPILE_CACHE_METRICS=1   # injects COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
+```
+
+Look for `CompilationCacheMetrics` (`note: X hits / Y cacheable tasks`) in `xcodebuild` output. If cross-run changes (such as build numbers or per-run flags) keep hits low, set `SPMX_NO_COMPILE_CACHE=1` and keep only package store caching (`SPMX_STORE_DIR`).
 
 ## Explicit source package paths
 

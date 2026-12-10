@@ -3,7 +3,7 @@ title: spmx prune
 description: Remove stale projects, unreferenced store entries, and stale or oversized compilation caches, or configure automatic prune reminders.
 ---
 
-Cleans up missing project registrations, cached package versions (`checkouts`, `artifacts`, `prebuilts`) that are not referenced by any active project, and `~/.spmx/compilation-cache` (atomically as a unit when stale, or compacted/reset when exceeding `--max-cache-size`). `spmx prune` is a top-level alias for `spmx store prune`.
+Cleans up missing project registrations, cached package entries (`checkouts`, `repositories`, `artifacts`, `prebuilts`) that are not referenced by any active project, and `~/.spmx/compilation-cache` (atomically as a unit when stale, or compacted via `llvm-cas --prune` when exceeding `--max-cache-size`). `spmx prune` is a top-level alias for `spmx store prune`.
 
 ## Usage
 
@@ -18,8 +18,10 @@ spmx prune auto <enable|disable|status> [flags]
 | :--- | :--- | :--- |
 | `--dry-run` | `false` | Preview removals and reclaimable disk space without deleting anything. |
 | `--older-than <days>` | `30` | Only prune unreferenced entries and an inactive CAS older than this many days (`0` prunes all unreferenced). |
+| `--ci` | `false` | CI preset: immediately prune all unreferenced store entries regardless of age while preserving active CAS compaction. |
 | `--clean-compilation-cache` | `false` | Explicitly clear the entire compilation cache directory regardless of age. |
-| `--max-cache-size <size>` | — | Compact the compilation cache via `llvm-cas --prune` (or reset atomically if still over the limit, e.g. `500M`, `1.5G`, `2GiB`). |
+| `--max-cache-size <size>` | — | Compact `builtin/` and `generic/` CAS databases via `llvm-cas --prune` when over this limit (e.g. `500M`, `1.5G`, `2GiB`); preserves hot entries by default. |
+| `--reset-on-overflow` | `false` | Reset the compilation cache atomically if `llvm-cas --prune` cannot bring it under `--max-cache-size`. |
 | `--auto-every <days>` | `30` | Configure the automatic prune reminder interval in days (`0` disables). |
 | `--enable-auto` | `false` | Enable automatic prune reminders on explicit `spmx` commands (defaults to every `30` days). |
 | `--disable-auto` | `false` | Disable automatic prune reminders. |
@@ -53,8 +55,14 @@ spmx prune --dry-run
 # Prune all currently unreferenced entries regardless of age
 spmx prune --older-than 0
 
-# Compact (via llvm-cas --prune) or reset compilation cache if it exceeds 2 GB
+# CI preset: immediately drop unreferenced store packages/repos without wiping active CAS
+spmx prune --ci --max-cache-size 2G
+
+# Compact compilation cache if it exceeds 2 GiB (preserves hot entries if still over)
 spmx prune --max-cache-size 2G
+
+# Enforce a hard cap by resetting atomically if compaction isn't enough
+spmx prune --max-cache-size 2G --reset-on-overflow
 
 # Clear the entire compilation cache directory immediately
 spmx prune --clean-compilation-cache

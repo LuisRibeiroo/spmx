@@ -60,12 +60,16 @@ spmx store prune --older-than 7
 To compact or cap `~/.spmx/compilation-cache` on an active machine or CI runner:
 
 ```bash
-# Compact via `llvm-cas --prune` (or reset atomically if still over 2G)
+# Immediately drop unreferenced store packages/repos (useful after CI fallback restores)
+spmx store prune --ci
+
+# Compact CAS databases via `llvm-cas --prune` (add --reset-on-overflow to force reset if still over)
 spmx store prune --max-cache-size 2G
 
 # Clear the entire compilation cache directory immediately
 spmx store prune --clean-compilation-cache
 
-# Cap compilation cache growth during xcodebuild / swift builds
+# Cap compilation cache growth and inspect hit rate during xcodebuild / swift builds
 export SPMX_COMPILATION_CACHE_SIZE_LIMIT=2G
+export SPMX_COMPILE_CACHE_METRICS=1
 ```
