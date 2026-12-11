@@ -250,7 +250,20 @@ struct PackageSyncTests {
         let wsData = try JSONSerialization.data(withJSONObject: wsJSON, options: [.prettyPrinted])
         try wsData.write(to: wsURL)
 
-        let result = try engine.harvest(project: project)
+        final class LogBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var messages: [String] = []
+            func append(_ message: String) {
+                lock.lock()
+                messages.append(message)
+                lock.unlock()
+            }
+        }
+        let logBox = LogBox()
+        let result = try engine.harvest(
+            project: project,
+            options: HarvestOptions(verboseLogger: { logBox.append($0) })
+        )
 
         // Only valid entries were stored
         #expect(result.harvestedCheckouts.map(\.identity) == ["firebase-ios-sdk"])
@@ -264,7 +277,12 @@ struct PackageSyncTests {
         #expect(result.skippedItems.contains { $0.kind == "checkout" && $0.identifier == "swift-syntax" })
         #expect(result.skippedItems.contains { $0.kind == "checkout" && $0.identifier == "downloading-pkg.partial" })
         #expect(result.skippedItems.contains { $0.kind == "checkout" && $0.identifier == "unknown-pkg" })
-        #expect(result.skippedItems.contains { $0.kind == "artifact" && $0.identifier == "local-sdk/LocalBin" })
+        #expect(result.skippedItems.contains {
+            $0.kind == "artifact"
+                && $0.identifier == "local-sdk/LocalBin"
+                && $0.reason == "local artifact covered by checkout"
+        })
+        #expect(!logBox.messages.contains { $0.contains("Ignoring artifact 'local-sdk/LocalBin'") })
         #expect(result.skippedItems.contains { $0.kind == "prebuilt" && $0.identifier == "broken-macro" })
         #expect(result.skippedItems.contains { $0.kind == "prebuilt" && $0.identifier == "incomplete-macro" })
     }

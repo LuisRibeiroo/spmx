@@ -12,16 +12,19 @@ The shim injects, for example, `COMPILATION_CACHE_ENABLE_CACHING=YES`, `COMPILAT
 ## Bounding and cleaning the cache
 
 - Set `SPMX_COMPILATION_CACHE_DIR` to relocate the cache directory (for example, into a CI cache path).
-- Set `SPMX_COMPILATION_CACHE_SIZE_LIMIT` (e.g. `2G`) to pass a disk size cap to `xcodebuild` and `swift`.
-- Set `SPMX_COMPILE_CACHE_METRICS=1` to emit `CompilationCacheMetrics` hit/miss counts in `xcodebuild` output.
+- Set `SPMX_COMPILATION_CACHE_SIZE_LIMIT` (e.g. `2G`) to pass a disk size cap to `xcodebuild` and `swift`. Note that `llvm-cas` uses generational stores (`v1.1`, `v1.2`), so total size may temporarily exceed the cap until `llvm-cas --prune` drops the older generation.
+- Set `SPMX_COMPILE_CACHE_METRICS=1` to emit `CompilationCacheMetrics` hit/miss counts and per-task remarks in `xcodebuild` output (note: `-quiet` suppresses the summary block while per-task remarks still emit).
 - Run [`spmx prune`](/docs/commands/prune) (`spmx store prune`):
   - By default, `prune` never deletes individual files inside an active LLVM CAS; it clears the CAS atomically as a whole unit only when all entries are older than `--older-than` (or when `--clean-compilation-cache` is passed).
-  - Pass `--max-cache-size <size>` (for example `spmx prune --max-cache-size 2G`) to compact `builtin/` and `generic/` CAS databases via `llvm-cas --prune` while preserving hot entries by default (add `--reset-on-overflow` if you want an atomic reset when still over the cap).
+  - Pass `--max-cache-size <size>` (for example `spmx prune --max-cache-size 2G`) to compact `builtin/` and `generic/` CAS databases via `llvm-cas --prune` while preserving hot entries by default (add `--reset-on-overflow` if you want an atomic reset when still over the cap). `--max-cache-size` uses decimal SI units (`2G` = `2,000,000,000` bytes; pass `2GiB` for binary `1024^3`).
 
 ## Turning it off
 
+You can disable compilation caching globally or for a single invocation (including `flutter build ios`):
+
 ```bash
 SPMX_NO_COMPILE_CACHE=1 xcodebuild -scheme App build
+SPMX_NO_COMPILE_CACHE=1 flutter build ios --release --no-codesign
 ```
 
 ## Checking support

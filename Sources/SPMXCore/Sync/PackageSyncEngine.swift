@@ -1227,12 +1227,20 @@ public struct PackageSyncEngine: Sendable {
                 options.progressHandler?("harvesting artifact \(index + 1)/\(workspaceState.artifacts.count) (\(artifact.targetName))")
 
                 guard let checksum = artifact.checksum, !checksum.isEmpty else {
-                    options.verboseLogger?("Ignoring artifact '\(identifier)': missing checksum")
+                    let isLocalArtifact: Bool
+                    if case .local = artifact.source {
+                        isLocalArtifact = true
+                    } else {
+                        isLocalArtifact = false
+                    }
+                    if !isLocalArtifact {
+                        options.verboseLogger?("Ignoring artifact '\(identifier)': missing checksum")
+                    }
                     skippedItems.append(SkippedHarvestItem(
                         kind: "artifact",
                         identifier: identifier,
                         path: artifact.path,
-                        reason: "missing checksum"
+                        reason: isLocalArtifact ? "local artifact covered by checkout" : "missing checksum"
                     ))
                     continue
                 }

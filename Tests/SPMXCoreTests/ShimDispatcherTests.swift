@@ -622,11 +622,17 @@ struct ShimDispatcherTests {
         ).appendingPathComponent("SourcePackages")
         defer { try? FileManager.default.removeItem(at: expectedSourcePackages.deletingLastPathComponent()) }
 
+        let shimsDir = fakeHome.appendingPathComponent(".spmx/shims")
+        try FileManager.default.createDirectory(at: shimsDir, withIntermediateDirectories: true)
+
         let executor = MockProcessExecutor { request in
             // Verify hydration materialized the checkout before flutter ran
             let hydratedCheckout = expectedSourcePackages.appendingPathComponent("checkouts/swift-log/Package.swift")
             #expect(FileManager.default.fileExists(atPath: hydratedCheckout.path))
             #expect(request.environment[ExecutableLocator.flutterShimActiveEnvironmentKey] == "1")
+            // Shims directory must remain on PATH so child xcodebuild receives COMPILATION_CACHE_* flags.
+            let pathEntries = (request.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            #expect(pathEntries.contains(shimsDir.path))
             #expect(request.canReplaceProcess == false)
 
             // Simulate flutter/xcodebuild producing a new package checkout + workspace-state.json during build
@@ -688,7 +694,7 @@ struct ShimDispatcherTests {
             argv0: "flutter",
             arguments: ["build", "ios", "--no-codesign"],
             workingDirectory: projectDir.path,
-            environment: ["PATH": binDir.path]
+            environment: ["PATH": "\(shimsDir.path):\(binDir.path)"]
         )
 
         #expect(outcome.role == .flutter)
@@ -700,6 +706,94 @@ struct ShimDispatcherTests {
             identity: "swift-numerics",
             revision: "0a5bc04095a675662cf24757cc0640aa2204253b"
         ))
+
+        // Nested child `flutter` invocation sees SPMX_FLUTTER_SHIM_ACTIVE=1 and passes straight to realFlutter.
+        let nestedExecutor = MockProcessExecutor { _ in 0 }
+        let nestedDispatcher = ShimDispatcher(
+            store: store,
+            executableLocator: ExecutableLocator(homeDirectory: fakeHome),
+            processExecutor: nestedExecutor,
+            cacheProbe: MockCacheProbe(),
+            toolchainProvider: { sampleToolchain() },
+            flutterCommandRunner: MockFlutterCommandRunner(),
+            homeDirectory: fakeHome
+        )
+        let nestedOutcome = try nestedDispatcher.dispatch(
+            argv0: "flutter",
+            arguments: ["build", "ios", "--no-codesign"],
+            workingDirectory: projectDir.path,
+            environment: [
+                "PATH": "\(shimsDir.path):\(binDir.path)",
+                ExecutableLocator.flutterShimActiveEnvironmentKey: "1"
+            ]
+        )
+        #expect(nestedOutcome.bypassed == true)
+        #expect(nestedOutcome.didHydrate == false)
+        #expect(nestedOutcome.didHarvest == false)
+        #expect(nestedOutcome.executedExecutablePath == realFlutter.path)
+        #expect(nestedExecutor.requests.last?.canReplaceProcess == true)
+        let nestedPathEntries = (nestedExecutor.requests.last?.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        #expect(nestedPathEntries.contains(shimsDir.path))
+    }
+
+    @Test("Shims skip SourcePackages/checkouts subprojects and do not register /var/folders temp paths")
+    func shimsSkipCheckoutSubprojectsAndTempRegistration() throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fakeHome = tempDir.appendingPathComponent("home")
+        let binDir = tempDir.appendingPathComponent("bin")
+        let realXcodebuild = binDir.appendingPathComponent("xcodebuild")
+        let realSwift = binDir.appendingPathComponent("swift")
+        try makeExecutableFile(at: realXcodebuild)
+        try makeExecutableFile(at: realSwift)
+
+        let store = GlobalStore(rootURL: tempDir.appendingPathComponent("store"))
+        try seedCheckoutAndPopulateStore(store: store, tempDir: tempDir)
+
+        // 1. Subproject inside DerivedData/App/SourcePackages/checkouts/some-pkg must be skipped completely
+        let checkoutPkgDir = tempDir.appendingPathComponent("DerivedData/App/SourcePackages/checkouts/some-pkg")
+        try createSwiftPackage(at: checkoutPkgDir)
+
+        let executor = MockProcessExecutor { _ in 0 }
+        let dispatcher = ShimDispatcher(
+            store: store,
+            executableLocator: ExecutableLocator(homeDirectory: fakeHome),
+            processExecutor: executor,
+            cacheProbe: MockCacheProbe(xcodeSupported: true, swiftSupported: true),
+            toolchainProvider: { sampleToolchain() },
+            flutterCommandRunner: MockFlutterCommandRunner(),
+            homeDirectory: fakeHome
+        )
+
+        let swiftCheckoutOutcome = try dispatcher.dispatch(
+            argv0: "swift",
+            arguments: ["package", "resolve"],
+            workingDirectory: checkoutPkgDir.path,
+            environment: ["PATH": binDir.path]
+        )
+        #expect(swiftCheckoutOutcome.didHydrate == false)
+        #expect(swiftCheckoutOutcome.didHarvest == false)
+        #expect(executor.requests.last?.canReplaceProcess == true)
+
+        // 2. Normal project located under /var/folders/... temp directory hydrates/harvests but does not pollute index.json
+        let workspaceDir = tempDir.appendingPathComponent("temp-xcode-app")
+        let workspaceURL = try createXcodeProject(at: workspaceDir)
+        let ddDir = tempDir.appendingPathComponent("temp-dd")
+
+        let tempOutcome = try dispatcher.dispatch(
+            argv0: "xcodebuild",
+            arguments: [
+                "-workspace", workspaceURL.path,
+                "-scheme", "SampleApp",
+                "-derivedDataPath", ddDir.path,
+                "build"
+            ],
+            workingDirectory: workspaceDir.path,
+            environment: ["PATH": binDir.path]
+        )
+        #expect(tempOutcome.didHydrate == true)
+        #expect(try store.readIndex().projects.isEmpty)
     }
 
     // MARK: - Xcodebuild Shim

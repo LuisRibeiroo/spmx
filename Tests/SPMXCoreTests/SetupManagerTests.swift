@@ -48,6 +48,49 @@ struct SetupManagerTests {
         }
     }
 
+    @Test("Setup and uninstall honor SPMX_STORE_DIR and SPMX_COMPILATION_CACHE_DIR overrides")
+    func honorsCustomStoreAndCompilationCacheEnvOverrides() throws {
+        let home = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let customStore = home.appendingPathComponent("custom-store")
+        let customCache = home.appendingPathComponent("custom-ccache")
+        let env = [
+            GlobalStore.storeDirectoryEnvironmentKey: customStore.path,
+            CompilationCacheConfig.directoryEnvironmentKey: customCache.path
+        ]
+
+        let result = try SetupManager.setup(
+            noModifyPath: true,
+            binaryPath: home.appendingPathComponent(".spmx/bin/spmx"),
+            homeDirectory: home,
+            shell: "/bin/zsh",
+            environment: env
+        )
+
+        let fm = FileManager.default
+        #expect(result.storeDirectory.path == customStore.standardizedFileURL.path)
+        #expect(result.compilationCacheDirectory.path == customCache.standardizedFileURL.path)
+        #expect(fm.fileExists(atPath: customStore.path))
+        #expect(fm.fileExists(atPath: customCache.path))
+        #expect(!fm.fileExists(atPath: home.appendingPathComponent(".spmx/store").path))
+        #expect(!fm.fileExists(atPath: home.appendingPathComponent(".spmx/compilation-cache").path))
+
+        let banner = result.summaryBanner(style: .plain)
+        #expect(banner.contains(customStore.standardizedFileURL.path))
+        #expect(banner.contains(customCache.standardizedFileURL.path))
+
+        let uninstallResult = try SetupManager.uninstall(
+            purge: true,
+            homeDirectory: home,
+            environment: env
+        )
+        #expect(uninstallResult.purgedStore)
+        #expect(uninstallResult.purgedCompilationCache)
+        #expect(!fm.fileExists(atPath: customStore.path))
+        #expect(!fm.fileExists(atPath: customCache.path))
+    }
+
     @Test("Idempotently injects and removes PATH block across zsh, bash, and fish")
     func idempotentRCInjectionAndRemoval() throws {
         let cases: [(shell: String, relPath: String, expectedExport: String)] = [

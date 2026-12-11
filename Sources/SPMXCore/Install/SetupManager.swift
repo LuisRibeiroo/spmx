@@ -240,11 +240,14 @@ public struct SetupManager: Sendable {
         let spmxDir = homeDirectory.appendingPathComponent(".spmx")
         let binDir = spmxDir.appendingPathComponent("bin")
         let shimsDir = spmxDir.appendingPathComponent("shims")
-        let storeDir = spmxDir.appendingPathComponent("store")
-        let compilationCacheDir = spmxDir.appendingPathComponent("compilation-cache")
+        let storeDir = GlobalStore.defaultRootURL(environment: environment, homeDirectory: homeDirectory)
+        let compilationCacheDir = CompilationCacheConfig.defaultCacheDirectory(
+            environment: environment,
+            homeDirectory: homeDirectory
+        )
 
         stepObserver?(.running(step: "Initializing directories", detail: spmxDir.path))
-        for directory in [binDir, shimsDir, storeDir, compilationCacheDir] {
+        for directory in [spmxDir, binDir, shimsDir, storeDir, compilationCacheDir] {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         stepObserver?(.completed(step: "Directories initialized", detail: spmxDir.path))
@@ -386,8 +389,11 @@ public struct SetupManager: Sendable {
         let spmxDir = homeDirectory.appendingPathComponent(".spmx")
         let shimsDir = spmxDir.appendingPathComponent("shims")
         let binaryURL = spmxDir.appendingPathComponent("bin").appendingPathComponent("spmx")
-        let storeDir = spmxDir.appendingPathComponent("store")
-        let compilationCacheDir = spmxDir.appendingPathComponent("compilation-cache")
+        let storeDir = GlobalStore.defaultRootURL(environment: environment, homeDirectory: homeDirectory)
+        let compilationCacheDir = CompilationCacheConfig.defaultCacheDirectory(
+            environment: environment,
+            homeDirectory: homeDirectory
+        )
 
         let removedShims = try removeIfExists(at: shimsDir, fileManager: fileManager)
         let removedBinary = try removeIfExists(at: binaryURL, fileManager: fileManager)

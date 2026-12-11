@@ -1,7 +1,7 @@
 class Spmx < Formula
   desc "Performant Swift Package Manager — global APFS CoW store and transparent shims for Swift & Flutter"
   homepage "https://spmx.io"
-  version "0.2.7"
+  version "0.2.8"
   url "https://get.spmx.io/releases/download/v#{version}/spmx-macos-universal.tar.gz"
   # Replace with the SHA-256 printed by `.github/workflows/release.yml` when cutting a release.
   sha256 "f64686002e5ff4cf6c76e5e2e737b4832c868f646c4654a34154b166886b5fe8"

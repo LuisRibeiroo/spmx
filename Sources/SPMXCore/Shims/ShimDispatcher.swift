@@ -180,12 +180,33 @@ public struct ShimDispatcher: Sendable {
             )
         }
 
-        let childEnv = executableLocator.sanitizedEnvironment(
-            from: environment,
-            additionalEnvironment: [
-                ExecutableLocator.flutterShimActiveEnvironmentKey: "1"
-            ]
-        )
+        // Prevent recursive flutter shim loops when realFlutter invokes a child flutter binary,
+        // while keeping shims in PATH so child xcodebuild/swift invocations remain active.
+        if CompilationCacheConfig.isTruthy(environment[ExecutableLocator.flutterShimActiveEnvironmentKey]) {
+            let exitCode = try processExecutor.execute(
+                ShimExecutionRequest(
+                    executablePath: realFlutter,
+                    arguments: analysis.forwardedArguments,
+                    workingDirectory: workingDirectory,
+                    environment: environment,
+                    canReplaceProcess: true
+                )
+            )
+            return ShimDispatchOutcome(
+                role: .flutter,
+                exitCode: exitCode,
+                bypassed: true,
+                didHydrate: false,
+                didHarvest: false,
+                injectedCompilationCache: false,
+                executedExecutablePath: realFlutter,
+                forwardedArguments: analysis.forwardedArguments
+            )
+        }
+
+        // Preserve shims in PATH so xcodebuild/swift spawned by flutter build still hit spmx shims.
+        var childEnv = environment
+        childEnv[ExecutableLocator.flutterShimActiveEnvironmentKey] = "1"
 
         guard let initialProject = try? ProjectDetector.detect(in: workingDirectory),
               initialProject.type == .flutter
@@ -361,6 +382,7 @@ public struct ShimDispatcher: Sendable {
                             project: targetProject,
                             options: HydrateOptions(
                                 sourcePackagesOverride: destinationURL.path,
+                                registerProject: Self.shouldRegisterProject(at: targetProject.rootPath),
                                 verboseLogger: verboseLogger
                             )
                         )
@@ -412,6 +434,7 @@ public struct ShimDispatcher: Sendable {
                         project: targetProject,
                         options: HarvestOptions(
                             sourcePackagesOverride: sourcePackagesURL.path,
+                            registerProject: Self.shouldRegisterProject(at: targetProject.rootPath),
                             verboseLogger: verboseLogger
                         )
                     )
@@ -490,6 +513,11 @@ public struct ShimDispatcher: Sendable {
             detectedProject = detectXcodeProject(analysis: analysis, workingDirectory: workingDirectory)
         }
 
+        let skipProjectSync = Self.isCheckoutOrStoreSubproject(
+            detectedProject?.rootPath ?? workingDirectory,
+            storeRootPath: store.rootURL.path
+        )
+
         if let excludedTarget = detectedProject?.rootPath ?? (store.isProjectExcluded(at: workingDirectory) ? workingDirectory : nil),
            store.isProjectExcluded(at: excludedTarget) {
             let exitCode = try processExecutor.execute(
@@ -514,7 +542,7 @@ public struct ShimDispatcher: Sendable {
         }
 
         var didHydrate = false
-        if analysis.shouldHydrate && !hasClonedOverride && !flutterShimActive, var project = detectedProject {
+        if analysis.shouldHydrate && !hasClonedOverride && !flutterShimActive && !skipProjectSync, var project = detectedProject {
             if project.type == .flutter {
                 let integrator = makeFlutterIntegrator()
                 if let prepared = try? integrator.prepareForHydration(
@@ -533,6 +561,7 @@ public struct ShimDispatcher: Sendable {
                         project: project,
                         options: HydrateOptions(
                             sourcePackagesOverride: derivedDataSourcePackagesOverride,
+                            registerProject: Self.shouldRegisterProject(at: project.rootPath),
                             verboseLogger: verboseLogger
                         )
                     )
@@ -568,21 +597,23 @@ public struct ShimDispatcher: Sendable {
             verboseLogger?("xcodebuild compilation cache: skipped (explicit COMPILATION_CACHE_* arguments provided)")
         }
 
+        let shouldAttemptHarvest = analysis.shouldHarvest && !skipProjectSync
         let exitCode = try processExecutor.execute(
             ShimExecutionRequest(
                 executablePath: realXcodebuild,
                 arguments: finalArguments,
                 workingDirectory: workingDirectory,
                 environment: sanitizedEnv,
-                canReplaceProcess: !analysis.shouldHarvest
+                canReplaceProcess: !shouldAttemptHarvest
             )
         )
 
         var didHarvest = false
-        if analysis.shouldHarvest && exitCode == 0 {
+        if shouldAttemptHarvest && exitCode == 0 {
             let freshProject = detectXcodeProject(analysis: analysis, workingDirectory: workingDirectory)
                 ?? detectedProject
-            if let freshProject {
+            if let freshProject,
+               !Self.isCheckoutOrStoreSubproject(freshProject.rootPath, storeRootPath: store.rootURL.path) {
                 let harvestOverride = analysis.clonedSourcePackagesDirPath.map {
                     DerivedDataPathCalculator.canonicalizePath($0, currentDirectory: workingDirectory)
                 } ?? derivedDataSourcePackagesOverride
@@ -597,6 +628,7 @@ public struct ShimDispatcher: Sendable {
                             project: freshProject,
                             options: HarvestOptions(
                                 sourcePackagesOverride: harvestOverride,
+                                registerProject: Self.shouldRegisterProject(at: freshProject.rootPath),
                                 verboseLogger: verboseLogger
                             )
                         )
@@ -689,7 +721,12 @@ public struct ShimDispatcher: Sendable {
             )
         }
 
-        if store.isProjectExcluded(at: packageRoot) {
+        let skipProjectSync = Self.isCheckoutOrStoreSubproject(
+            packageRoot,
+            storeRootPath: store.rootURL.path
+        )
+
+        if store.isProjectExcluded(at: packageRoot) || skipProjectSync {
             let (finalArguments, _) = applySwiftBuildCacheFlags(
                 analysis: analysis,
                 arguments: arguments,
@@ -710,7 +747,7 @@ public struct ShimDispatcher: Sendable {
             return ShimDispatchOutcome(
                 role: .swift,
                 exitCode: exitCode,
-                bypassed: true,
+                bypassed: store.isProjectExcluded(at: packageRoot),
                 didHydrate: false,
                 didHarvest: false,
                 injectedCompilationCache: false,
@@ -735,6 +772,7 @@ public struct ShimDispatcher: Sendable {
                     project: project,
                     options: HydrateOptions(
                         sourcePackagesOverride: sourcePackagesOverride,
+                        registerProject: Self.shouldRegisterProject(at: project.rootPath),
                         verboseLogger: verboseLogger
                     )
                 )
@@ -779,6 +817,7 @@ public struct ShimDispatcher: Sendable {
                     project: freshProject,
                     options: HarvestOptions(
                         sourcePackagesOverride: sourcePackagesOverride,
+                        registerProject: Self.shouldRegisterProject(at: freshProject.rootPath),
                         verboseLogger: verboseLogger
                     )
                 )
@@ -870,6 +909,42 @@ public struct ShimDispatcher: Sendable {
             executableResolver: LocatorBackedFlutterExecutableResolver(locator: executableLocator),
             commandRunner: flutterCommandRunner
         )
+    }
+
+    /// Returns `true` when `path` resides inside an extracted SwiftPM checkout directory
+    /// (`SourcePackages/checkouts/` or `.build/checkouts/`) or inside the global store itself.
+    static func isCheckoutOrStoreSubproject(_ path: String, storeRootPath: String) -> Bool {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        let storeStandardized = URL(fileURLWithPath: storeRootPath).standardizedFileURL.path
+        let storeResolved = URL(fileURLWithPath: storeRootPath).resolvingSymlinksInPath().standardizedFileURL.path
+
+        for candidate in [standardized, resolved] {
+            if candidate == storeStandardized || candidate.hasPrefix("\(storeStandardized)/")
+                || candidate == storeResolved || candidate.hasPrefix("\(storeResolved)/") {
+                return true
+            }
+            if candidate.contains("/SourcePackages/checkouts/")
+                || candidate.hasSuffix("/SourcePackages/checkouts")
+                || candidate.contains("/.build/checkouts/")
+                || candidate.hasSuffix("/.build/checkouts") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Suppresses registering ephemeral macOS per-user temporary directories (`/var/folders/...`)
+    /// so CI/build scratch directories do not pollute `index.json` and `spmx store status`.
+    static func shouldRegisterProject(at path: String) -> Bool {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        for candidate in [standardized, resolved] {
+            if candidate.hasPrefix("/var/folders/") || candidate.hasPrefix("/private/var/folders/") {
+                return false
+            }
+        }
+        return true
     }
 }
 
