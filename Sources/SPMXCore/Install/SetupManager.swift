@@ -219,6 +219,7 @@ public enum SetupStepEvent: Sendable, Equatable {
 /// Manages global `spmx` directory initialization, shim symlinks, shell RC integration, and uninstall.
 public struct SetupManager: Sendable {
     public static let shimNames: [String] = ["flutter", "xcodebuild", "swift"]
+    public static let xcrunWrapperName = "xcrun"
     public static let blockStartMarker = "# >>> spmx >>>"
     public static let blockEndMarker = "# <<< spmx <<<"
 
@@ -280,7 +281,9 @@ public struct SetupManager: Sendable {
             try createOrUpdateSymlink(at: shimURL, destination: targetBinary, fileManager: fileManager)
             createdShims.append(shimURL)
         }
-        stepObserver?(.completed(step: "Shims linked", detail: "\(shimNames.joined(separator: ", ")) -> \(targetBinary.path)"))
+        let xcrunWrapperURL = shimsDir.appendingPathComponent(xcrunWrapperName)
+        try createOrUpdateXcrunWrapper(at: xcrunWrapperURL, fileManager: fileManager)
+        stepObserver?(.completed(step: "Shims linked", detail: "\(shimNames.joined(separator: ", ")), \(xcrunWrapperName) -> \(targetBinary.path)"))
 
         var localBinSymlink: URL?
         let localBinDir = homeDirectory.appendingPathComponent(".local/bin").standardizedFileURL
@@ -514,6 +517,35 @@ public struct SetupManager: Sendable {
             }
         }
         return false
+    }
+
+    private static func createOrUpdateXcrunWrapper(at wrapperURL: URL, fileManager: FileManager) throws {
+        // `/bin/sh` carries an `arm64e` slice, so `/usr/bin/arch -arm64e xcrun xcodebuild ...`
+        // (used by Flutter on Apple Silicon) can execute cleanly before chaining into our shim.
+        let script = """
+        #!/bin/sh
+        # spmx-managed xcrun wrapper
+        if [ "${SPMX_DISABLE:-}" = "1" ] || [ "${SPMX_DISABLE:-}" = "true" ]; then
+          exec /usr/bin/xcrun "$@"
+        fi
+        case "${1:-}" in
+          xcodebuild|swift)
+            SHIMS_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+            TOOL="$1"
+            shift
+            exec "${SHIMS_DIR}/${TOOL}" "$@"
+            ;;
+          *)
+            exec /usr/bin/xcrun "$@"
+            ;;
+        esac
+        """
+        if let attrs = try? fileManager.attributesOfItem(atPath: wrapperURL.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            try fileManager.removeItem(at: wrapperURL)
+        }
+        try Data(script.utf8).write(to: wrapperURL, options: .atomic)
+        try fileManager.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: wrapperURL.path)
     }
 
     private static func shouldManageLocalBinLink(

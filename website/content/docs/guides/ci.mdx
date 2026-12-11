@@ -32,7 +32,7 @@ Set `SPMX_VERBOSE=1` if you want each `xcodebuild` / `flutter` / `swift` step to
 
 The store and the workspace must be on the same APFS volume for zero-copy clones; on a different volume spmx falls back to copying.
 
-To pin a version, set `SPMX_VERSION`, for example `SPMX_VERSION=v0.2.8`.
+To pin a version, set `SPMX_VERSION`, for example `SPMX_VERSION=v0.2.9`.
 
 ## Cache keys and Bitrise / CI providers
 
@@ -51,10 +51,11 @@ Provider-specific SPM steps (such as Bitrise's `restore-spm-cache` and `save-spm
 Because Xcode runs CAS validation/promotion on restored caches and writes new objects on every miss, a low hit rate can make warm builds slower than cold builds. Turn on diagnostic remarks to verify your project's actual hit rate in CI logs:
 
 ```bash
-export SPMX_COMPILE_CACHE_METRICS=1   # injects COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES
+export SPMX_COMPILE_CACHE_METRICS=summary   # 1-line summary without 1,000+ per-key remark lines
+# or: export SPMX_COMPILE_CACHE_METRICS=1  # full per-task remarks + 1-line summary
 ```
 
-Look for `CompilationCacheMetrics` (`note: X hits / Y cacheable tasks`) or per-task `cache found for key` / `cache miss` remarks in `xcodebuild` output. Note that passing `-quiet` to `xcodebuild` suppresses the `CompilationCacheMetrics` and `Build Timing Summary` blocks while per-task remarks continue to appear. If cross-run changes keep hits low, set `SPMX_NO_COMPILE_CACHE=1` (globally or scoped to a single step) and keep only package store caching (`SPMX_STORE_DIR`).
+spmx prints `note: spmx CompilationCacheMetrics: X hits (...), Y misses` at the end of each `xcodebuild` build action even when `-quiet` suppresses Xcode's built-in `CompilationCacheMetrics` block. If cross-run changes keep hits low, set `SPMX_NO_COMPILE_CACHE=1` (globally or scoped to a single step) and keep only package store caching (`SPMX_STORE_DIR`).
 
 ## Explicit source package paths
 

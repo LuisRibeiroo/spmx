@@ -26,6 +26,8 @@ struct SetupManagerTests {
         #expect(fm.fileExists(atPath: first.storeDirectory.path))
         #expect(fm.fileExists(atPath: first.compilationCacheDirectory.path))
         #expect(first.shimPaths.count == 3)
+        let xcrunWrapper = first.shimsDirectory.appendingPathComponent(SetupManager.xcrunWrapperName)
+        #expect(fm.isExecutableFile(atPath: xcrunWrapper.path))
 
         for name in ["flutter", "xcodebuild", "swift"] {
             let shimURL = first.shimsDirectory.appendingPathComponent(name)
@@ -89,6 +91,50 @@ struct SetupManagerTests {
         #expect(uninstallResult.purgedCompilationCache)
         #expect(!fm.fileExists(atPath: customStore.path))
         #expect(!fm.fileExists(atPath: customCache.path))
+    }
+
+    @Test("xcrun wrapper routes arch -arm64e xcrun xcodebuild through shims and delegates queries")
+    func xcrunWrapperRoutesXcodebuildAndDelegatesOtherTools() throws {
+        let home = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let result = try SetupManager.setup(
+            noModifyPath: true,
+            binaryPath: home.appendingPathComponent(".spmx/bin/spmx"),
+            homeDirectory: home,
+            shell: "/bin/zsh"
+        )
+
+        let xcrunPath = result.shimsDirectory.appendingPathComponent(SetupManager.xcrunWrapperName).path
+        let xcodebuildShim = result.shimsDirectory.appendingPathComponent("xcodebuild")
+        try FileManager.default.removeItem(at: xcodebuildShim)
+        let stubScript = "#!/bin/sh\necho \"SHIM:$*\"\n"
+        try Data(stubScript.utf8).write(to: xcodebuildShim)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: xcodebuildShim.path)
+
+        #if arch(arm64)
+        let archRun = try CommandExecutor.run(
+            executablePath: "/usr/bin/arch",
+            arguments: ["-arm64e", xcrunPath, "xcodebuild", "-scheme", "Alpha", "build"]
+        )
+        #expect(archRun.exitCode == 0)
+        #expect(archRun.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "SHIM:-scheme Alpha build")
+        #endif
+
+        let directRun = try CommandExecutor.run(
+            executablePath: xcrunPath,
+            arguments: ["xcodebuild", "-workspace", "Runner.xcworkspace"]
+        )
+        #expect(directRun.exitCode == 0)
+        #expect(directRun.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "SHIM:-workspace Runner.xcworkspace")
+
+        let bypassedRun = try CommandExecutor.run(
+            executablePath: xcrunPath,
+            arguments: ["xcodebuild", "-version"],
+            environment: ["SPMX_DISABLE": "1"]
+        )
+        #expect(bypassedRun.exitCode == 0)
+        #expect(!bypassedRun.stdout.contains("SHIM:"))
     }
 
     @Test("Idempotently injects and removes PATH block across zsh, bash, and fish")

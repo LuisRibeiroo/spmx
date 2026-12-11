@@ -3,7 +3,7 @@ title: Shims
 description: How flutter, xcodebuild and swift are intercepted without changing your workflow.
 ---
 
-After `spmx setup`, `~/.spmx/shims` contains `flutter`, `xcodebuild` and `swift`, all symlinks to one multicall binary. When it starts, it looks at the name it was invoked as and behaves accordingly, the way BusyBox and puro do.
+After `spmx setup`, `~/.spmx/shims` contains `flutter`, `xcodebuild`, `swift`, and an `xcrun` wrapper. The tool shims are symlinks to one multicall binary that inspects `argv[0]`, the way BusyBox and puro do; the `xcrun` wrapper keeps `/usr/bin/arch -arm64e xcrun xcodebuild ...` (used by Flutter on Apple Silicon) routing through `~/.spmx/shims/xcodebuild` while forwarding all other `xcrun` commands straight to `/usr/bin/xcrun`.
 
 ## Finding the real tool
 
@@ -31,5 +31,5 @@ When `flutter` runs `xcodebuild` internally, it sets `SPMX_FLUTTER_SHIM_ACTIVE=1
 | `SPMX_STORE_DIR` | move the store |
 | `SPMX_COMPILATION_CACHE_DIR` | move the compilation cache |
 | `SPMX_COMPILATION_CACHE_SIZE_LIMIT` | cap compilation cache size (`2G`, `500M`, etc.) |
-| `SPMX_COMPILE_CACHE_METRICS=1` | inject `COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES` on `xcodebuild` |
+| `SPMX_COMPILE_CACHE_METRICS=1` | inject `COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES` on `xcodebuild` and emit a `note: spmx CompilationCacheMetrics:` summary (`=summary` collapses per-task remark lines into that single line) |
 | `SPMX_SHIMS_DIR` | move the shims directory |

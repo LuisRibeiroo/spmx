@@ -1412,4 +1412,100 @@ struct ShimDispatcherTests {
         #expect(probe.swiftBuildCacheCapability(swiftPath: swiftBin.path, environment: [:]) == .se0547)
         #expect(counter.count == 7)
     }
+
+    @Test("CompilationCacheMetricsCollector summarizes CAS remarks and filters them in summary mode")
+    func compilationCacheMetricsCollectorAndSummaryMode() throws {
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var stdout = Data()
+            var stderr = Data()
+            func appendStdout(_ d: Data) { lock.lock(); stdout.append(d); lock.unlock() }
+            func appendStderr(_ d: Data) { lock.lock(); stderr.append(d); lock.unlock() }
+        }
+
+        let summaryBox = DataBox()
+        let summaryCollector = CompilationCacheMetricsCollector(
+            mode: .summary,
+            stdoutWriter: { summaryBox.appendStdout($0) },
+            stderrWriter: { summaryBox.appendStderr($0) }
+        )
+        summaryCollector.consumeStdout(Data("/path/A.swift:1:1: note: cache found for key 0x1\nwarning: keep this warning\n".utf8))
+        summaryCollector.consumeStderr(Data("note: replay cache hit\nnote: using CAS output cached\nnote: cache miss for key 0x2\n".utf8))
+        let summary = summaryCollector.finish()
+
+        #expect(summary.keyHits == 1)
+        #expect(summary.replayHits == 1)
+        #expect(summary.outputCached == 1)
+        #expect(summary.totalHits == 3)
+        #expect(summary.misses == 1)
+
+        let outText = String(decoding: summaryBox.stdout, as: UTF8.self)
+        let errText = String(decoding: summaryBox.stderr, as: UTF8.self)
+        #expect(outText == "warning: keep this warning\n")
+        #expect(!errText.contains("note: replay cache hit"))
+        #expect(errText.contains("note: spmx CompilationCacheMetrics: 3 hits (1 key, 1 replay, 1 CAS output), 1 misses"))
+
+        // Remarks mode keeps raw CAS notes AND appends summary line.
+        let remarksBox = DataBox()
+        let remarksCollector = CompilationCacheMetricsCollector(
+            mode: .remarks,
+            stdoutWriter: { remarksBox.appendStdout($0) },
+            stderrWriter: { remarksBox.appendStderr($0) }
+        )
+        remarksCollector.consumeStdout(Data("note: cache found for key 0xabc\n".utf8))
+        _ = remarksCollector.finish()
+        #expect(String(decoding: remarksBox.stdout, as: UTF8.self) == "note: cache found for key 0xabc\n")
+        #expect(String(decoding: remarksBox.stderr, as: UTF8.self).contains("note: spmx CompilationCacheMetrics: 1 hits"))
+
+        // Config + Flutter implicit xcodebuild parsing + dispatcher propagation.
+        let summaryConfig = CompilationCacheConfig.resolve(environment: [CompilationCacheConfig.metricsEnvironmentKey: "summary"])
+        #expect(summaryConfig.metricsMode == .summary)
+        #expect(summaryConfig.emitDiagnosticRemarks == true)
+        #expect(summaryConfig.xcodebuildArguments.contains("COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES"))
+
+        let flutterXcodeArgs = [
+            "-clonedSourcePackagesDirPath", "/tmp/build/ios/swift_packages",
+            "-configuration", "Release-Alpha",
+            "-quiet",
+            "-workspace", "/tmp/ios/Runner.xcworkspace",
+            "-scheme", "Alpha",
+            "BUILD_DIR=/tmp/build/ios",
+            "CODE_SIGNING_ALLOWED=NO"
+        ]
+        let parsed = XcodebuildShimParser.parse(arguments: flutterXcodeArgs)
+        #expect(parsed.isImplicitBuild == true)
+        #expect(parsed.shouldInjectCompilationCache == true)
+        #expect(parsed.clonedSourcePackagesDirPath == "/tmp/build/ios/swift_packages")
+
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fakeHome = tempDir.appendingPathComponent("home")
+        let binDir = tempDir.appendingPathComponent("bin")
+        try makeExecutableFile(at: binDir.appendingPathComponent("xcodebuild"))
+        let projectDir = tempDir.appendingPathComponent("xcode-app")
+        let workspaceURL = try createXcodeProject(at: projectDir)
+
+        let executor = MockProcessExecutor { _ in 0 }
+        let dispatcher = ShimDispatcher(
+            store: GlobalStore(rootURL: tempDir.appendingPathComponent("store")),
+            executableLocator: ExecutableLocator(homeDirectory: fakeHome),
+            processExecutor: executor,
+            cacheProbe: MockCacheProbe(xcodeSupported: true, swiftSupported: true),
+            toolchainProvider: { sampleToolchain() },
+            flutterCommandRunner: MockFlutterCommandRunner(),
+            homeDirectory: fakeHome
+        )
+        let dispatchOutcome = try dispatcher.dispatch(
+            argv0: "xcodebuild",
+            arguments: ["-workspace", workspaceURL.path, "-scheme", "SampleApp", "build"],
+            workingDirectory: projectDir.path,
+            environment: [
+                "PATH": binDir.path,
+                CompilationCacheConfig.metricsEnvironmentKey: "summary"
+            ]
+        )
+        #expect(dispatchOutcome.injectedCompilationCache == true)
+        #expect(executor.requests.last?.metricsMode == .summary)
+        #expect(executor.requests.last?.canReplaceProcess == false)
+    }
 }

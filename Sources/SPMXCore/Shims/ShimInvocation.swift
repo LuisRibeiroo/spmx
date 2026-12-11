@@ -34,6 +34,32 @@ public enum ShimError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Mode controlling diagnostic remark injection and per-invocation CAS summary logging
+/// (`SPMX_COMPILE_CACHE_METRICS=1` vs `SPMX_COMPILE_CACHE_METRICS=summary`).
+public enum CompilationCacheMetricsMode: Equatable, Sendable {
+    case off
+    case remarks
+    case summary
+
+    public static func resolve(_ rawValue: String?) -> CompilationCacheMetricsMode {
+        guard let normalized = rawValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !normalized.isEmpty
+        else {
+            return .off
+        }
+        switch normalized {
+        case "summary", "quiet", "compact":
+            return .summary
+        case "1", "true", "yes", "remarks", "full":
+            return .remarks
+        default:
+            return .off
+        }
+    }
+}
+
 /// Configuration for the shared LLVM CAS / SwiftPM compilation cache (`~/.spmx/compilation-cache`).
 public struct CompilationCacheConfig: Equatable, Sendable {
     public static let directoryEnvironmentKey = "SPMX_COMPILATION_CACHE_DIR"
@@ -45,22 +71,26 @@ public struct CompilationCacheConfig: Equatable, Sendable {
     public let isEnabled: Bool
     public let sizeLimit: String?
     public let emitDiagnosticRemarks: Bool
+    public let metricsMode: CompilationCacheMetricsMode
 
     public init(
         cacheDirectory: URL,
         isEnabled: Bool,
         sizeLimit: String? = nil,
-        emitDiagnosticRemarks: Bool = false
+        emitDiagnosticRemarks: Bool = false,
+        metricsMode: CompilationCacheMetricsMode? = nil
     ) {
         self.cacheDirectory = cacheDirectory.standardizedFileURL
         self.isEnabled = isEnabled
         self.sizeLimit = sizeLimit
-        self.emitDiagnosticRemarks = emitDiagnosticRemarks
+        let resolvedMode = metricsMode ?? (emitDiagnosticRemarks ? .remarks : .off)
+        self.metricsMode = resolvedMode
+        self.emitDiagnosticRemarks = resolvedMode != .off
     }
 
     /// Resolves the compilation cache directory (`~/.spmx/compilation-cache` or `SPMX_COMPILATION_CACHE_DIR`),
     /// optional size limit (`SPMX_COMPILATION_CACHE_SIZE_LIMIT`),
-    /// diagnostic remarks (`SPMX_COMPILE_CACHE_METRICS=1`),
+    /// diagnostic remarks (`SPMX_COMPILE_CACHE_METRICS=1` or `summary`),
     /// and whether compilation caching is enabled (`SPMX_NO_COMPILE_CACHE=1` disables it).
     public static func resolve(
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -71,12 +101,13 @@ public struct CompilationCacheConfig: Equatable, Sendable {
         let rawLimit = environment[sizeLimitEnvironmentKey]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let sizeLimit = (rawLimit?.isEmpty == false) ? rawLimit : nil
-        let emitDiagnosticRemarks = isTruthy(environment[metricsEnvironmentKey])
+        let metricsMode = CompilationCacheMetricsMode.resolve(environment[metricsEnvironmentKey])
         return CompilationCacheConfig(
             cacheDirectory: directory,
             isEnabled: !disabled,
             sizeLimit: sizeLimit,
-            emitDiagnosticRemarks: emitDiagnosticRemarks
+            emitDiagnosticRemarks: metricsMode != .off,
+            metricsMode: metricsMode
         )
     }
 
@@ -452,6 +483,142 @@ public struct DefaultCompilationCacheProbe: CompilationCacheProbing, Sendable {
     }
 }
 
+/// Collected CAS hit/miss counts parsed from Xcode / LLVM diagnostic remark output.
+public struct CompilationCacheMetricsSummary: Equatable, Sendable {
+    public var keyHits: Int = 0
+    public var replayHits: Int = 0
+    public var outputCached: Int = 0
+    public var misses: Int = 0
+
+    public var totalHits: Int {
+        keyHits + replayHits + outputCached
+    }
+
+    public var formattedSummaryLine: String {
+        "note: spmx CompilationCacheMetrics: \(totalHits) hits (\(keyHits) key, \(replayHits) replay, \(outputCached) CAS output), \(misses) misses"
+    }
+
+    /// Updates counters for a single output line and returns `true` when the line is a standalone CAS remark.
+    @discardableResult
+    public mutating func ingest(line: String) -> Bool {
+        if line.contains("note: cache found for key") {
+            keyHits += 1
+            return true
+        }
+        if line.contains("note: replay cache hit") {
+            replayHits += 1
+            return true
+        }
+        if line.contains("note: using CAS output cached") {
+            outputCached += 1
+            return true
+        }
+        if line.contains("note: cache miss") {
+            misses += 1
+            return true
+        }
+        return false
+    }
+}
+
+/// Thread-safe streaming line processor that forwards child output (optionally collapsing pure CAS remarks in `.summary` mode)
+/// and tracks `CompilationCacheMetricsSummary` totals across `stdout` and `stderr`.
+public final class CompilationCacheMetricsCollector: @unchecked Sendable {
+    private let mode: CompilationCacheMetricsMode
+    private let stdoutWriter: @Sendable (Data) -> Void
+    private let stderrWriter: @Sendable (Data) -> Void
+    private let lock = NSLock()
+    private var stdoutBuffer = Data()
+    private var stderrBuffer = Data()
+    private var metrics = CompilationCacheMetricsSummary()
+
+    public init(
+        mode: CompilationCacheMetricsMode,
+        stdoutWriter: @escaping @Sendable (Data) -> Void = { FileHandle.standardOutput.write($0) },
+        stderrWriter: @escaping @Sendable (Data) -> Void = { FileHandle.standardError.write($0) }
+    ) {
+        self.mode = mode
+        self.stdoutWriter = stdoutWriter
+        self.stderrWriter = stderrWriter
+    }
+
+    public func consumeStdout(_ chunk: Data) {
+        consume(chunk, isStderr: false)
+    }
+
+    public func consumeStderr(_ chunk: Data) {
+        consume(chunk, isStderr: true)
+    }
+
+    public func finish() -> CompilationCacheMetricsSummary {
+        lock.lock()
+        let remainingStdout = stdoutBuffer
+        let remainingStderr = stderrBuffer
+        stdoutBuffer.removeAll(keepingCapacity: false)
+        stderrBuffer.removeAll(keepingCapacity: false)
+
+        if !remainingStdout.isEmpty {
+            let lineText = String(decoding: remainingStdout, as: UTF8.self)
+            let isCASRemark = metrics.ingest(line: lineText)
+            if mode != .summary || !isCASRemark {
+                stdoutWriter(remainingStdout)
+            }
+        }
+        if !remainingStderr.isEmpty {
+            let lineText = String(decoding: remainingStderr, as: UTF8.self)
+            let isCASRemark = metrics.ingest(line: lineText)
+            if mode != .summary || !isCASRemark {
+                stderrWriter(remainingStderr)
+            }
+        }
+
+        let snapshot = metrics
+        lock.unlock()
+
+        if mode != .off {
+            stderrWriter(Data("\(snapshot.formattedSummaryLine)\n".utf8))
+        }
+        return snapshot
+    }
+
+    private func consume(_ chunk: Data, isStderr: Bool) {
+        guard !chunk.isEmpty else { return }
+        lock.lock()
+        var buffer = isStderr ? stderrBuffer : stdoutBuffer
+        buffer.append(chunk)
+
+        var outputChunks: [Data] = []
+        var searchStart = buffer.startIndex
+        let newline = UInt8(ascii: "\n")
+
+        while let newlineIndex = buffer[searchStart...].firstIndex(of: newline) {
+            let lineEnd = buffer.index(after: newlineIndex)
+            let lineData = Data(buffer[searchStart..<lineEnd])
+            let lineString = String(decoding: lineData, as: UTF8.self)
+            let isCASRemark = metrics.ingest(line: lineString)
+            if mode != .summary || !isCASRemark {
+                outputChunks.append(lineData)
+            }
+            searchStart = lineEnd
+        }
+
+        if searchStart > buffer.startIndex {
+            buffer.removeSubrange(buffer.startIndex..<searchStart)
+        }
+        if isStderr {
+            stderrBuffer = buffer
+        } else {
+            stdoutBuffer = buffer
+        }
+        lock.unlock()
+
+        let writer = isStderr ? stderrWriter : stdoutWriter
+        for data in outputChunks {
+            writer(data)
+        }
+    }
+}
+
 /// Request passed to ``ShimProcessExecuting`` to run a real tool binary.
 public struct ShimExecutionRequest: Equatable, Sendable {
     public let executablePath: String
@@ -459,19 +626,22 @@ public struct ShimExecutionRequest: Equatable, Sendable {
     public let workingDirectory: String
     public let environment: [String: String]
     public let canReplaceProcess: Bool
+    public let metricsMode: CompilationCacheMetricsMode
 
     public init(
         executablePath: String,
         arguments: [String],
         workingDirectory: String,
         environment: [String: String],
-        canReplaceProcess: Bool
+        canReplaceProcess: Bool,
+        metricsMode: CompilationCacheMetricsMode = .off
     ) {
         self.executablePath = executablePath
         self.arguments = arguments
         self.workingDirectory = workingDirectory
         self.environment = environment
         self.canReplaceProcess = canReplaceProcess
+        self.metricsMode = metricsMode
     }
 }
 
@@ -481,7 +651,8 @@ public protocol ShimProcessExecuting: Sendable {
 }
 
 /// Default process executor using `execve` for zero-overhead pass-throughs when allowed,
-/// or `Foundation.Process` with inherited `stdin`/`stdout`/`stderr` when post-execution harvesting is required.
+/// `Foundation.Process` with inherited `stdin`/`stdout`/`stderr` when post-execution harvesting is required,
+/// or streaming pipe inspection when compilation-cache metrics collection is active.
 public struct SystemShimProcessExecutor: ShimProcessExecuting, Sendable {
     public let allowProcessReplacement: Bool
 
@@ -490,6 +661,10 @@ public struct SystemShimProcessExecutor: ShimProcessExecuting, Sendable {
     }
 
     public func execute(_ request: ShimExecutionRequest) throws -> Int32 {
+        if request.metricsMode != .off {
+            return try executeWithMetricsCapture(request)
+        }
+
         if allowProcessReplacement && request.canReplaceProcess {
             try replaceCurrentProcess(request)
         }
@@ -513,6 +688,68 @@ public struct SystemShimProcessExecutor: ShimProcessExecuting, Sendable {
         }
 
         process.waitUntilExit()
+        if process.terminationReason == .uncaughtSignal {
+            return 128 + process.terminationStatus
+        }
+        return process.terminationStatus
+    }
+
+    private func executeWithMetricsCapture(_ request: ShimExecutionRequest) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: request.executablePath)
+        process.arguments = request.arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: request.workingDirectory)
+        process.environment = request.environment
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        let collector = CompilationCacheMetricsCollector(mode: request.metricsMode)
+        let drainGroup = DispatchGroup()
+
+        drainGroup.enter()
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                drainGroup.leave()
+            } else {
+                collector.consumeStdout(chunk)
+            }
+        }
+
+        drainGroup.enter()
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                drainGroup.leave()
+            } else {
+                collector.consumeStderr(chunk)
+            }
+        }
+
+        do {
+            try process.run()
+        } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            drainGroup.leave()
+            drainGroup.leave()
+            let code = (error as NSError).code
+            throw ShimError.processExecutionFailed(
+                executablePath: request.executablePath,
+                errno: Int32(code),
+                message: error.localizedDescription
+            )
+        }
+
+        process.waitUntilExit()
+        drainGroup.wait()
+        _ = collector.finish()
+
         if process.terminationReason == .uncaughtSignal {
             return 128 + process.terminationStatus
         }

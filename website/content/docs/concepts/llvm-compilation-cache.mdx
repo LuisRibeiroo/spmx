@@ -13,7 +13,7 @@ The shim injects, for example, `COMPILATION_CACHE_ENABLE_CACHING=YES`, `COMPILAT
 
 - Set `SPMX_COMPILATION_CACHE_DIR` to relocate the cache directory (for example, into a CI cache path).
 - Set `SPMX_COMPILATION_CACHE_SIZE_LIMIT` (e.g. `2G`) to pass a disk size cap to `xcodebuild` and `swift`. Note that `llvm-cas` uses generational stores (`v1.1`, `v1.2`), so total size may temporarily exceed the cap until `llvm-cas --prune` drops the older generation.
-- Set `SPMX_COMPILE_CACHE_METRICS=1` to emit `CompilationCacheMetrics` hit/miss counts and per-task remarks in `xcodebuild` output (note: `-quiet` suppresses the summary block while per-task remarks still emit).
+- Set `SPMX_COMPILE_CACHE_METRICS=1` to emit per-task CAS remarks plus a `note: spmx CompilationCacheMetrics:` summary at exit (even when `-quiet` suppresses Xcode's summary block), or `SPMX_COMPILE_CACHE_METRICS=summary` to print only that single summary line.
 - Run [`spmx prune`](/docs/commands/prune) (`spmx store prune`):
   - By default, `prune` never deletes individual files inside an active LLVM CAS; it clears the CAS atomically as a whole unit only when all entries are older than `--older-than` (or when `--clean-compilation-cache` is passed).
   - Pass `--max-cache-size <size>` (for example `spmx prune --max-cache-size 2G`) to compact `builtin/` and `generic/` CAS databases via `llvm-cas --prune` while preserving hot entries by default (add `--reset-on-overflow` if you want an atomic reset when still over the cap). `--max-cache-size` uses decimal SI units (`2G` = `2,000,000,000` bytes; pass `2GiB` for binary `1024^3`).

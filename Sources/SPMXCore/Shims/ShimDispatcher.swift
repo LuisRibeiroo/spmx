@@ -574,6 +574,7 @@ public struct ShimDispatcher: Sendable {
 
         var finalArguments = arguments
         var injectedCompilationCache = false
+        var activeMetricsMode: CompilationCacheMetricsMode = .off
         if analysis.shouldInjectCompilationCache {
             let cacheConfig = CompilationCacheConfig.resolve(
                 environment: environment,
@@ -589,6 +590,7 @@ public struct ShimDispatcher: Sendable {
                 let injectedArgs = cacheConfig.xcodebuildArguments
                 finalArguments.append(contentsOf: injectedArgs)
                 injectedCompilationCache = true
+                activeMetricsMode = cacheConfig.metricsMode
                 verboseLogger?("xcodebuild compilation cache: enabled (\(injectedArgs.joined(separator: " ")))")
             } else {
                 verboseLogger?("xcodebuild compilation cache: skipped (Xcode < 16)")
@@ -604,7 +606,8 @@ public struct ShimDispatcher: Sendable {
                 arguments: finalArguments,
                 workingDirectory: workingDirectory,
                 environment: sanitizedEnv,
-                canReplaceProcess: !shouldAttemptHarvest
+                canReplaceProcess: !shouldAttemptHarvest && activeMetricsMode == .off,
+                metricsMode: activeMetricsMode
             )
         )
 
