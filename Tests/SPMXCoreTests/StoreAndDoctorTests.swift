@@ -1100,6 +1100,57 @@ struct StoreAndDoctorTests {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
+
+    @Test("StoreManager.prune evicts legacy checkout subprojects and stale unpinned checkout revisions")
+    func pruneEvictsCheckoutSubprojectsAndStaleRevisions() throws {
+        let tmp = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let store = GlobalStore(rootURL: tmp.appendingPathComponent("store"))
+        try store.ensureLayout()
+
+        // Create a real Flutter project with Runner.xcworkspace Package.resolved pinned to rev-new,
+        // while leaving a legacy Runner.xcodeproj Package.resolved still pinned to rev-old.
+        let appRoot = tmp.appendingPathComponent("flutter-app")
+        let workspaceDir = appRoot.appendingPathComponent("ios/Runner.xcworkspace/xcshareddata/swiftpm")
+        let legacyProjDir = appRoot.appendingPathComponent("ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm")
+        try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: legacyProjDir, withIntermediateDirectories: true)
+        try "name: flutter_app\n".write(to: appRoot.appendingPathComponent("pubspec.yaml"), atomically: true, encoding: .utf8)
+
+        try writePackageResolvedV2(
+            at: workspaceDir.appendingPathComponent("Package.resolved"),
+            pins: [("app-check", "https://github.com/example/app-check.git", "rev-new", "2.0.0")]
+        )
+        try writePackageResolvedV2(
+            at: legacyProjDir.appendingPathComponent("Package.resolved"),
+            pins: [("app-check", "https://github.com/example/app-check.git", "rev-old", "1.0.0")]
+        )
+
+        // Also register an existing checkout subproject directory from an older spmx version
+        // whose fallbackIdentities includes `app-check` (must be evicted even while on disk).
+        let legacyCheckoutProject = tmp.appendingPathComponent("DerivedData/Runner/SourcePackages/checkouts/attentive-ios-sdk")
+        try FileManager.default.createDirectory(at: legacyCheckoutProject, withIntermediateDirectories: true)
+
+        try store.registerProject(at: appRoot.path, packageIdentities: ["app-check"])
+        try store.registerProject(at: legacyCheckoutProject.path, packageIdentities: ["app-check"])
+
+        try store.storeCheckout(from: try makePayloadDir(in: tmp, name: "new", bytes: 400), identity: "app-check", revision: "rev-new")
+        try store.storeCheckout(from: try makePayloadDir(in: tmp, name: "old", bytes: 900), identity: "app-check", revision: "rev-old")
+
+        let manager = StoreManager(store: store, compilationCacheURL: tmp.appendingPathComponent("ccache"), homeDirectory: tmp)
+        let statusBefore = try manager.status()
+        #expect(statusBefore.activeProjectsCount == 1)
+        #expect(statusBefore.missingProjectsCount == 1)
+
+        let report = try manager.prune(options: PruneOptions(ciMode: true))
+        let expectedOldCheckout = try store.checkoutURL(identity: "app-check", revision: "rev-old").path
+        let expectedNewCheckout = try store.checkoutURL(identity: "app-check", revision: "rev-new").path
+        #expect(report.removedCheckouts == [expectedOldCheckout])
+        #expect(report.removedMissingProjects == [legacyCheckoutProject.standardizedFileURL.path])
+        #expect(FileManager.default.fileExists(atPath: expectedNewCheckout))
+        #expect(!FileManager.default.fileExists(atPath: expectedOldCheckout))
+    }
 }
 
 private struct StubGitRunner: GitCommandRunning {

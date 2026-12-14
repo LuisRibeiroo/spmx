@@ -501,19 +501,27 @@ public struct CompilationCacheMetricsSummary: Equatable, Sendable {
     /// Updates counters for a single output line and returns `true` when the line is a standalone CAS remark.
     @discardableResult
     public mutating func ingest(line: String) -> Bool {
-        if line.contains("note: cache found for key") {
+        let lower = line.lowercased()
+        // Never treat compiler errors or warnings as standalone CAS remarks.
+        if lower.contains("error:") || lower.contains("warning:") {
+            return false
+        }
+        if lower.contains("local cache found for key") || lower.contains("cache found for key") {
             keyHits += 1
             return true
         }
-        if line.contains("note: replay cache hit") {
+        if lower.contains("replay cache hit") {
             replayHits += 1
             return true
         }
-        if line.contains("note: using CAS output cached") {
+        if lower.contains("using cas output cached") {
             outputCached += 1
             return true
         }
-        if line.contains("note: cache miss") {
+        if lower.contains("local cache miss")
+            || lower.contains("replay cache miss")
+            || lower.contains("note: cache miss")
+            || lower.contains("remark: cache miss") {
             misses += 1
             return true
         }
@@ -1074,27 +1082,84 @@ public enum XcodebuildShimParser {
         "-scheme",
         "-target",
         "-configuration",
-        "-sdk",
-        "-destination",
-        "-archivePath",
-        "-resultBundlePath",
         "-xcconfig",
+        "-arch",
+        "-sdk",
         "-toolchain",
-        "-jobs",
-        "-resultStreamVersion",
+        "-destination",
         "-destination-timeout",
-        "-testPlan",
+        "-jobs",
+        "-maximum-concurrent-test-device-destinations",
+        "-maximum-concurrent-test-simulator-destinations",
+        "-parallel-testing-enabled",
+        "-parallel-testing-worker-count",
+        "-maximum-parallel-testing-workers",
+        "-enableAddressSanitizer",
+        "-enableThreadSanitizer",
+        "-enableUndefinedBehaviorSanitizer",
+        "-resultBundlePath",
+        "-resultStreamPath",
+        "-resultBundleVersion",
+        "-resultStreamVersion",
+        "-archivePath",
         "-exportOptionsPlist",
+        "-enableCodeCoverage",
+        "-enableCodesizeProfile",
+        "-codesizeProfileOutputDir",
         "-exportPath",
         "-exportArchivePath",
         "-localizationPath",
         "-exportLanguage",
+        "-defaultLanguage",
+        "-xctestrun",
+        "-testProductsPath",
+        "-enablePerformanceTestsDiagnostics",
+        "-testPlan",
+        "-only-testing",
+        "-skip-testing",
+        "-test-timeouts-enabled",
+        "-default-test-execution-time-allowance",
+        "-maximum-test-execution-time-allowance",
+        "-test-iterations",
+        "-test-repetition-relaunch-enabled",
+        "-only-test-configuration",
+        "-skip-test-configuration",
+        "-collect-test-diagnostics",
+        "-testLanguage",
+        "-testRegion",
+        "-test-enumeration-style",
+        "-test-enumeration-format",
+        "-test-enumeration-output-path",
+        "-packageCachePath",
+        "-packageAuthorizationProvider",
+        "-defaultPackageRegistryURL",
+        "-packageDependencySCMToRegistryTransformation",
+        "-packageFingerprintPolicy",
+        "-packageSigningEntityPolicy",
         "-authenticationKeyPath",
         "-authenticationKeyID",
         "-authenticationKeyIssuerID",
-        "-packageCachePath",
-        "-defaultPackageRegistryURL",
-        "-scmProvider"
+        "-scmProvider",
+        "-convert-project",
+        "-find-executable",
+        "-find-library",
+        "-framework",
+        "-library",
+        "-headers",
+        "-output",
+        "-platform",
+        "-osVersion",
+        "-modelCode",
+        "-architecture",
+        "-architectureVariant",
+        "-buildVersion",
+        "-importPath",
+        "-downloadPlatform",
+        "-importPlatform",
+        "-downloadComponent",
+        "-importComponent",
+        "-deleteComponent",
+        "-showComponent"
     ]
 
     private static let queryFlags: Set<String> = [
@@ -1104,11 +1169,13 @@ public enum XcodebuildShimParser {
         "-list",
         "-showsdks",
         "-showBuildSettings",
+        "-showBuildSettingsForIndex",
         "-showdestinations",
         "-showTestPlans",
         "-checkFirstLaunchStatus",
         "-runFirstLaunch",
         "-exportArchive",
+        "-exportNotarizedApp",
         "-exportLocalizations",
         "-importLocalizations"
     ]

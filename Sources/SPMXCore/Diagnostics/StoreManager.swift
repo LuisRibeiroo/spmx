@@ -379,7 +379,8 @@ public struct StoreManager: Sendable {
         var activeProjects: [StoreIndex.RegisteredProject] = []
         var missingProjectsCount = 0
         for project in index.projects.values {
-            if DiagnosticsSupport.isDirectory(atPath: project.path, fileManager: fileManager) {
+            if DiagnosticsSupport.isDirectory(atPath: project.path, fileManager: fileManager),
+               !ShimDispatcher.isCheckoutOrStoreSubproject(project.path, storeRootPath: store.rootURL.path) {
                 activeProjects.append(project)
             } else {
                 missingProjectsCount += 1
@@ -437,7 +438,10 @@ public struct StoreManager: Sendable {
         }
 
         let activeProjects = index.projects.values
-            .filter { DiagnosticsSupport.isDirectory(atPath: $0.path, fileManager: fileManager) }
+            .filter {
+                DiagnosticsSupport.isDirectory(atPath: $0.path, fileManager: fileManager)
+                    && !ShimDispatcher.isCheckoutOrStoreSubproject($0.path, storeRootPath: store.rootURL.path)
+            }
             .sorted { $0.path < $1.path }
 
         // Precompute refs for projects without pinnedDependencies
@@ -517,7 +521,8 @@ public struct StoreManager: Sendable {
         var activeProjects: [StoreIndex.RegisteredProject] = []
 
         for (key, project) in index.projects.sorted(by: { $0.key < $1.key }) {
-            if DiagnosticsSupport.isDirectory(atPath: project.path, fileManager: fileManager) {
+            if DiagnosticsSupport.isDirectory(atPath: project.path, fileManager: fileManager),
+               !ShimDispatcher.isCheckoutOrStoreSubproject(project.path, storeRootPath: store.rootURL.path) {
                 activeProjects.append(project)
             } else {
                 missingProjectKeys.append(key)
@@ -962,8 +967,16 @@ public struct StoreManager: Sendable {
 
         let detected = try? ProjectDetector.detect(in: project.path, fileManager: fileManager)
 
-        // 1. Collect Package.resolved pins
-        var resolvedPaths = detected?.allPackageResolvedPaths ?? []
+        // 1. Collect Package.resolved pins (prefer active per-target lockfiles on Flutter workspaces so stale xcodeproj copies do not pin old revisions)
+        var resolvedPaths: [String]
+        if let detected,
+           detected.type == .flutter,
+           let targetResolved = detected.flutterInfo?.targets.compactMap(\.packageResolvedPath),
+           !targetResolved.isEmpty {
+            resolvedPaths = targetResolved
+        } else {
+            resolvedPaths = detected?.allPackageResolvedPaths ?? []
+        }
         let directResolved = URL(fileURLWithPath: project.path).appendingPathComponent("Package.resolved").path
         if fileManager.fileExists(atPath: directResolved) && !resolvedPaths.contains(directResolved) {
             resolvedPaths.append(directResolved)

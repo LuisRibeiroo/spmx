@@ -1465,17 +1465,51 @@ struct ShimDispatcherTests {
 
         let flutterXcodeArgs = [
             "-clonedSourcePackagesDirPath", "/tmp/build/ios/swift_packages",
+            "-skipPackagePluginValidation",
+            "-skipPackageSignatureValidation",
             "-configuration", "Release-Alpha",
             "-quiet",
             "-workspace", "/tmp/ios/Runner.xcworkspace",
             "-scheme", "Alpha",
             "BUILD_DIR=/tmp/build/ios",
+            "-sdk", "iphoneos",
+            "-destination", "generic/platform=iOS",
+            "-arch", "arm64",
+            "-resultBundlePath", "/tmp/temporary_result_bundle.xcresult",
+            "-resultBundleVersion", "3",
             "CODE_SIGNING_ALLOWED=NO"
         ]
         let parsed = XcodebuildShimParser.parse(arguments: flutterXcodeArgs)
+        #expect(parsed.actions.isEmpty)
         #expect(parsed.isImplicitBuild == true)
         #expect(parsed.shouldInjectCompilationCache == true)
         #expect(parsed.clonedSourcePackagesDirPath == "/tmp/build/ios/swift_packages")
+
+        // Verify Xcode 27.2 capitalized & lowercase diagnostic remarks are both counted, while warnings/errors stay untouched.
+        let xcode27Box = DataBox()
+        let xcode27Collector = CompilationCacheMetricsCollector(
+            mode: .summary,
+            stdoutWriter: { xcode27Box.appendStdout($0) },
+            stderrWriter: { xcode27Box.appendStderr($0) }
+        )
+        let xcode27Sample = [
+            "Local cache found for key 0x111",
+            "Replay cache hit",
+            "Using CAS output cached",
+            "Local cache miss for key 0x222",
+            "Replay cache miss",
+            "note: cache miss",
+            "warning: file cache miss reference kept"
+        ].joined(separator: "\n") + "\n"
+        xcode27Collector.consumeStdout(Data(xcode27Sample.utf8))
+        let xcode27Summary = xcode27Collector.finish()
+        #expect(xcode27Summary.keyHits == 1)
+        #expect(xcode27Summary.replayHits == 1)
+        #expect(xcode27Summary.outputCached == 1)
+        #expect(xcode27Summary.totalHits == 3)
+        #expect(xcode27Summary.misses == 3)
+        #expect(String(decoding: xcode27Box.stdout, as: UTF8.self) == "warning: file cache miss reference kept\n")
+        #expect(String(decoding: xcode27Box.stderr, as: UTF8.self).contains("note: spmx CompilationCacheMetrics: 3 hits (1 key, 1 replay, 1 CAS output), 3 misses"))
 
         let tempDir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -1507,5 +1541,28 @@ struct ShimDispatcherTests {
         #expect(dispatchOutcome.injectedCompilationCache == true)
         #expect(executor.requests.last?.metricsMode == .summary)
         #expect(executor.requests.last?.canReplaceProcess == false)
+
+        // Regression test: Flutter's exact implicit xcodebuild flags including `-resultBundleVersion 3` must inject CAS.
+        let flutterDispatchOutcome = try dispatcher.dispatch(
+            argv0: "xcodebuild",
+            arguments: [
+                "-clonedSourcePackagesDirPath", tempDir.appendingPathComponent("swift_packages").path,
+                "-configuration", "Release-Alpha",
+                "-quiet",
+                "-workspace", workspaceURL.path,
+                "-scheme", "Alpha",
+                "-resultBundlePath", tempDir.appendingPathComponent("bundle.xcresult").path,
+                "-resultBundleVersion", "3",
+                "CODE_SIGNING_ALLOWED=NO"
+            ],
+            workingDirectory: projectDir.path,
+            environment: [
+                "PATH": binDir.path,
+                ExecutableLocator.flutterShimActiveEnvironmentKey: "1"
+            ]
+        )
+        #expect(flutterDispatchOutcome.injectedCompilationCache == true)
+        #expect(flutterDispatchOutcome.didHydrate == false)
+        #expect(flutterDispatchOutcome.forwardedArguments.contains("COMPILATION_CACHE_ENABLE_CACHING=YES"))
     }
 }
