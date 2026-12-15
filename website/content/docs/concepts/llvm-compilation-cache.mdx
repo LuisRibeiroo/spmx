@@ -27,6 +27,8 @@ SPMX_NO_COMPILE_CACHE=1 xcodebuild -scheme App build
 SPMX_NO_COMPILE_CACHE=1 flutter build ios --release --no-codesign
 ```
 
+In Flutter CI pipelines that run both `flutter build ios` and a separate `xcodebuild clean archive` step, keeping `SPMX_NO_COMPILE_CACHE=1` on `flutter build ios` prevents its intermediate build objects from filling a size-capped CAS and evicting restored `archive` entries.
+
 ## Checking support
 
 ```bash

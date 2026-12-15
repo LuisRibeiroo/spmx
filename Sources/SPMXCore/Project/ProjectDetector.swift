@@ -344,23 +344,7 @@ public struct ProjectDetector: Sendable {
         let workspaces = findWorkspaces(in: dirURL, fileManager: fileManager)
         let projects = findProjects(in: dirURL, fileManager: fileManager)
         if let containerURL = workspaces.first ?? projects.first {
-            let packageSwiftURL = dirURL.appendingPathComponent("Package.swift")
-            let manifestPath = fileManager.isRegularFile(atPath: packageSwiftURL.path) ? packageSwiftURL.path : nil
-            let resolvedPaths = locatePackageResolved(
-                for: .xcode,
-                rootPath: dirPath,
-                containerPath: containerURL.path,
-                fileManager: fileManager
-            )
-            return DetectedProject(
-                type: .xcode,
-                rootPath: dirPath,
-                containerPath: containerURL.path,
-                packageManifestPath: manifestPath,
-                packageResolvedPath: resolvedPaths.first,
-                allPackageResolvedPaths: resolvedPaths,
-                flutterInfo: nil
-            )
+            return buildContainerProject(containerURL: containerURL, fileManager: fileManager)
         }
 
         // 3. Pure SwiftPM package detection

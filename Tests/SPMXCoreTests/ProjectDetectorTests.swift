@@ -124,6 +124,12 @@ struct ProjectDetectorTests {
         #expect(detected.rootPath == tmp.path)
         #expect(detected.containerPath == tmp.appendingPathComponent("macos/Runner.xcworkspace").path)
         #expect(detected.packageResolvedPath == macResolved.path)
+
+        // Detecting directly inside `ios/` (without explicit -workspace) must also resolve to the Flutter root.
+        let fromIosDir = try ProjectDetector.detect(in: tmp.appendingPathComponent("ios").path)
+        #expect(fromIosDir.type == .flutter)
+        #expect(fromIosDir.rootPath == tmp.path)
+        #expect(fromIosDir.containerPath == tmp.appendingPathComponent("ios/Runner.xcworkspace").path)
     }
 
     @Test("Prioritizes .xcworkspace over .xcodeproj and ignores inner project.xcworkspace")

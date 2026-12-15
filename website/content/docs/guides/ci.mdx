@@ -32,19 +32,20 @@ Set `SPMX_VERBOSE=1` if you want each `xcodebuild` / `flutter` / `swift` step to
 
 The store and the workspace must be on the same APFS volume for zero-copy clones; on a different volume spmx falls back to copying.
 
-To pin a version, set `SPMX_VERSION`, for example `SPMX_VERSION=v0.2.10`.
+To pin a version, set `SPMX_VERSION`, for example `SPMX_VERSION=v0.2.11`.
 
 ## Cache keys and Bitrise / CI providers
 
 Provider-specific SPM steps (such as Bitrise's `restore-spm-cache` and `save-spm-cache`) only cache Xcode's default `SourcePackages` directory. To reuse spmx across ephemeral CI runners, use your provider's generic key-based cache steps (`restore-cache` / `save-cache`) with **exact keys**:
 
-- **`SPMX_STORE_DIR` (`~/.spmx/store`):** key on your `Package.resolved` checksum(s) **without** prefix fallback so old revisions do not accumulate in restored archives. If you do restore via a prefix fallback, run `spmx prune --ci` before saving to remove unreferenced checkouts, bare repositories, artifacts, and prebuilts immediately regardless of file `mtime` (without wiping the compilation cache).
+- **`SPMX_STORE_DIR` (`~/.spmx/store`):** key on your `Package.resolved` checksum(s) **without** prefix fallback so old revisions do not accumulate in restored archives. If you do restore via a prefix fallback, run `spmx prune --ci` before saving to remove unreferenced checkouts, bare repositories, artifacts, and prebuilts immediately regardless of file `mtime` (without wiping the compilation cache). When upgrading across `spmx` index/store cleanup releases, bump your exact store cache key once (e.g. `v3` -> `v4`) so `is_key_unique` saves the newly cleaned `index.json`.
 - **`SPMX_COMPILATION_CACHE_DIR` (`~/.spmx/compilation-cache`):** use a separate, periodically rotated exact key (for example, Xcode build version + week) without cross-week fallback keys. Set `SPMX_COMPILATION_CACHE_SIZE_LIMIT="2G"` (normalized automatically to integer `K`/`M`/`G`/`T` for `xcodebuild`) and optionally run `spmx prune --max-cache-size 2G` to compact `builtin/` and `generic/` CAS databases via `llvm-cas --prune` without wiping hot entries. Note that `spmx status` and `--max-cache-size 2G` use decimal SI units (`2G` = `2,000,000,000` bytes; use `2GiB` for binary `1024^3`), whereas `du -h` prints binary GiB.
 
 ### Bitrise workflow tips
 
 - Set the `xcode-archive` step's **`platform`** input explicitly (for example `iOS`) instead of `automatic` to avoid repeated `xcodebuild -showBuildSettings` queries before archiving.
 - Pass `-disableAutomaticPackageResolution` in extra `xcodebuild` options when using a committed `Package.resolved` so Xcode skips redundant remote Git checks.
+- **Flutter iOS + `xcodebuild archive` pipelines:** Scope `SPMX_NO_COMPILE_CACHE=1` to `flutter build ios` while keeping compilation cache enabled on `xcodebuild clean archive`. Because `flutter build ios` compiles with `BUILD_DIR` and flag differences from `archive`, sharing one size-capped (`2G`) CAS across both steps can evict restored archive entries before `xcode-archive` runs.
 
 ## Measure hit rate before keeping compilation cache enabled
 

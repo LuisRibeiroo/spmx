@@ -1127,13 +1127,15 @@ struct StoreAndDoctorTests {
             pins: [("app-check", "https://github.com/example/app-check.git", "rev-old", "1.0.0")]
         )
 
-        // Also register an existing checkout subproject directory from an older spmx version
-        // whose fallbackIdentities includes `app-check` (must be evicted even while on disk).
+        // Also register an existing checkout subproject directory and a duplicate `flutter-app/ios` project
+        // from older spmx versions (both must be evicted while on disk).
         let legacyCheckoutProject = tmp.appendingPathComponent("DerivedData/Runner/SourcePackages/checkouts/attentive-ios-sdk")
         try FileManager.default.createDirectory(at: legacyCheckoutProject, withIntermediateDirectories: true)
+        let duplicateIosProject = appRoot.appendingPathComponent("ios")
 
         try store.registerProject(at: appRoot.path, packageIdentities: ["app-check"])
         try store.registerProject(at: legacyCheckoutProject.path, packageIdentities: ["app-check"])
+        try store.registerProject(at: duplicateIosProject.path, packageIdentities: ["app-check"])
 
         try store.storeCheckout(from: try makePayloadDir(in: tmp, name: "new", bytes: 400), identity: "app-check", revision: "rev-new")
         try store.storeCheckout(from: try makePayloadDir(in: tmp, name: "old", bytes: 900), identity: "app-check", revision: "rev-old")
@@ -1141,13 +1143,16 @@ struct StoreAndDoctorTests {
         let manager = StoreManager(store: store, compilationCacheURL: tmp.appendingPathComponent("ccache"), homeDirectory: tmp)
         let statusBefore = try manager.status()
         #expect(statusBefore.activeProjectsCount == 1)
-        #expect(statusBefore.missingProjectsCount == 1)
+        #expect(statusBefore.missingProjectsCount == 2)
 
         let report = try manager.prune(options: PruneOptions(ciMode: true))
         let expectedOldCheckout = try store.checkoutURL(identity: "app-check", revision: "rev-old").path
         let expectedNewCheckout = try store.checkoutURL(identity: "app-check", revision: "rev-new").path
         #expect(report.removedCheckouts == [expectedOldCheckout])
-        #expect(report.removedMissingProjects == [legacyCheckoutProject.standardizedFileURL.path])
+        #expect(report.removedMissingProjects == [
+            legacyCheckoutProject.standardizedFileURL.path,
+            duplicateIosProject.standardizedFileURL.path
+        ].sorted())
         #expect(FileManager.default.fileExists(atPath: expectedNewCheckout))
         #expect(!FileManager.default.fileExists(atPath: expectedOldCheckout))
     }

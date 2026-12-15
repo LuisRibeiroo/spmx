@@ -883,12 +883,16 @@ public struct GlobalStore: Sendable {
             .replacingOccurrences(of: "\\", with: "_")
     }
 
-    private func canonicalizeProjectPath(_ path: String) -> String {
+    public static func canonicalizeProjectPath(_ path: String) -> String {
         let expanded = (path as NSString).expandingTildeInPath
         var standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
         while standardized.count > 1 && standardized.hasSuffix("/") {
             standardized.removeLast()
         }
         return standardized
+    }
+
+    private func canonicalizeProjectPath(_ path: String) -> String {
+        Self.canonicalizeProjectPath(path)
     }
 }

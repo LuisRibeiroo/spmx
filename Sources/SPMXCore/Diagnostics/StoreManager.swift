@@ -379,8 +379,7 @@ public struct StoreManager: Sendable {
         var activeProjects: [StoreIndex.RegisteredProject] = []
         var missingProjectsCount = 0
         for project in index.projects.values {
-            if DiagnosticsSupport.isDirectory(atPath: project.path, fileManager: fileManager),
-               !ShimDispatcher.isCheckoutOrStoreSubproject(project.path, storeRootPath: store.rootURL.path) {
+            if isActiveRegisteredProject(project, in: index.projects, fileManager: fileManager) {
                 activeProjects.append(project)
             } else {
                 missingProjectsCount += 1
@@ -439,8 +438,7 @@ public struct StoreManager: Sendable {
 
         let activeProjects = index.projects.values
             .filter {
-                DiagnosticsSupport.isDirectory(atPath: $0.path, fileManager: fileManager)
-                    && !ShimDispatcher.isCheckoutOrStoreSubproject($0.path, storeRootPath: store.rootURL.path)
+                isActiveRegisteredProject($0, in: index.projects, fileManager: fileManager)
             }
             .sorted { $0.path < $1.path }
 
@@ -521,8 +519,7 @@ public struct StoreManager: Sendable {
         var activeProjects: [StoreIndex.RegisteredProject] = []
 
         for (key, project) in index.projects.sorted(by: { $0.key < $1.key }) {
-            if DiagnosticsSupport.isDirectory(atPath: project.path, fileManager: fileManager),
-               !ShimDispatcher.isCheckoutOrStoreSubproject(project.path, storeRootPath: store.rootURL.path) {
+            if isActiveRegisteredProject(project, in: index.projects, fileManager: fileManager) {
                 activeProjects.append(project)
             } else {
                 missingProjectKeys.append(key)
@@ -1470,6 +1467,27 @@ public struct StoreManager: Sendable {
         if remaining.isEmpty {
             try? fileManager.removeItem(at: directoryURL)
         }
+    }
+
+    private func isActiveRegisteredProject(
+        _ project: StoreIndex.RegisteredProject,
+        in allProjects: [String: StoreIndex.RegisteredProject],
+        fileManager: FileManager
+    ) -> Bool {
+        guard DiagnosticsSupport.isDirectory(atPath: project.path, fileManager: fileManager),
+              !ShimDispatcher.isCheckoutOrStoreSubproject(project.path, storeRootPath: store.rootURL.path) else {
+            return false
+        }
+        // Evict duplicate Flutter platform subdirectories (e.g. `repo/ios`) when the parent Flutter root (`repo`) is already registered.
+        if let detected = try? ProjectDetector.detect(in: project.path, fileManager: fileManager),
+           detected.type == .flutter {
+            let projectCanonical = GlobalStore.canonicalizeProjectPath(project.path)
+            let rootCanonical = GlobalStore.canonicalizeProjectPath(detected.rootPath)
+            if rootCanonical != projectCanonical, allProjects[rootCanonical] != nil {
+                return false
+            }
+        }
+        return true
     }
 
     private func sanitizeStoreComponent(_ raw: String) -> String {
