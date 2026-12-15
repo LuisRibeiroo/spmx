@@ -4,7 +4,7 @@ class Spmx < Formula
   version "0.2.11"
   url "https://get.spmx.io/releases/download/v#{version}/spmx-macos-universal.tar.gz"
   # Replace with the SHA-256 printed by `.github/workflows/release.yml` when cutting a release.
-  sha256 "0cfd3a48bc571f51140363c80d06a39db77ec05c2dd389c29e8428be8fc91319"
+  sha256 "5bc7a6c4857bb62acf42da87ce1d7de32a71f1046414d800f9b16a970c839479"
   license "MIT"
 
   depends_on :macos
